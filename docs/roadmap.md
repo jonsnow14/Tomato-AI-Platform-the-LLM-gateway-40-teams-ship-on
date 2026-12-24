@@ -2,7 +2,7 @@
 
 Hackathon build plan for the internal LLM gateway. The build starts 22 December 2026 and finishes on **25 December 2026, 20:00 IST**. Mandatory work (phases 0–9) is done by 17:00 that day. Phase 10 uses the remaining window.
 
-Points decide the order: ship the contract and the chaos tests first, then the features judges can see in a trace. Service boundaries, data flow, and diagrams live in [ARCHITECTURE.md](ARCHITECTURE.md).
+Points decide the order: ship the contract and the chaos tests first, then the features judges can see in a trace. Service boundaries, data flow, and diagrams live in [ARCHITECTURE.md](ARCHITECTURE.md). Where this roadmap and that document disagree on the public ingress, fallback model choice, budget holds, cache hit rule, or the refund-agent token map, this roadmap wins.
 
 Times below are IST.
 
@@ -12,18 +12,27 @@ Times below are IST.
 | --- | --- | --- |
 | Language | Python 3.12, FastAPI | One language covers the gateway, control plane, eval runner, and refund agent. SSE and tool calls are straightforward. |
 | Processes | `gateway`, `control`, `trace-worker`, `eval-runner`, `refund-agent`, `admin` | Matches the expected services. Same image, different commands. |
+| Ingress | Caddy, public ports 80 and 443 only | Judges use one origin for `/v1/*` and `/api/eval/*`. |
+| Deploy | One VM, `docker compose`, `restart: unless-stopped` | The live link has to answer in an incognito window through 31 Jan. |
 | Control data | Postgres 16 + pgvector | Teams, keys, policies, prompts, evals, traces, and embeddings in one database. |
-| Hot-path state | Redis | API-key cache, RPM, budget counters, circuit breaker, semantic-cache index pointer, trace stream. |
+| Hot-path state | Redis | API-key cache, RPM, budget balances, in-flight holds, circuit breaker, trace stream. |
 | Queue | Redis Streams | Trace emit is one `XADD`. No extra broker. |
-| Providers | xAI (`https://api.x.ai/v1`, `XAI_API_KEY`) and Groq (`https://api.groq.com/openai/v1`, `GROQ_API_KEY`) | Both speak the OpenAI chat API, so one HTTP adapter serves both. Chaos names: `xai`, `groq`. Confirm model ids from current docs at implementation time. |
-| Embeddings | Local model (FastEmbed, MiniLM-class) | Keeps cache off a third vendor and inside the team boundary. |
+| Providers | xAI (`https://api.x.ai/v1`, `XAI_API_KEY`) and Groq (`https://api.groq.com/openai/v1`, `GROQ_API_KEY`) | Both speak the OpenAI chat API, so one HTTP adapter serves both. Chaos names: `xai`, `groq`. Each provider has its own model list and a default model per policy. Confirm model ids from current docs at implementation time. |
+| Embeddings | Local model (FastEmbed, MiniLM-class), weights baked into the image | Keeps cache off a third vendor and inside the team boundary. Loaded at gateway startup. |
 | Admin UI | Thin server-rendered pages on `control` first; richer UI only if time remains | G1 is real, but the APIs are the score. |
 
-Go is a later swap for the gateway process only if the load test misses the overhead target. Do not start in Go.
+Go is a later swap for the gateway process only if the tool-stream overhead target misses. Do not start in Go.
 
 ## What the judges call
 
 Keep these shapes exact. Turn test hooks on only when `TOMATO_EVAL_HOOKS=1`. Otherwise `POST /api/eval/team` and `GET /api/eval/providers` return 404.
+
+Caddy is the only public listener. Both of these are on that origin:
+
+| Public path | Upstream |
+| --- | --- |
+| `/v1/*`, `/healthz` | `gateway:8080` |
+| `/api/eval/*`, `/admin`, `/dashboard` | `control:8081` |
 
 ```
 POST /v1/chat/completions
@@ -36,29 +45,29 @@ OpenAI chat body. `stream: true` returns SSE (`text/event-stream`, `data: {chunk
 X-Tomato-Chaos: fail-provider=<name>
 ```
 
-`<name>` is one of the strings from `GET /api/eval/providers`. For that request only, the named provider is a failure before any network call. The request still succeeds through the other provider.
+`<name>` is one of the strings from `GET /api/eval/providers`. For that request only, the named provider is a failure before any network call. The request still succeeds through the other provider, using a model id that provider lists.
 
 - `POST /api/eval/team` with optional `{"rpm", "budget_inr", "blocked_topics"}` creates a team with one key and returns `{"api_key"}`.
 - `GET /api/eval/providers` returns `{"providers": ["<name>", ...]}`: the names the chaos header accepts.
 - Any model name the gateway does not know (judges send `"model": "auto"`) routes by the team's policy.
 
-Our provider names are `xai` and `groq`. A known model id pins that model, then falls back on failure.
+Our provider names are `xai` and `groq`. A known model id selects the provider that lists it. Fallback sends the next provider's default model for the team policy.
 
 ## Schedule
 
 | Day | Window (IST) | Phases | Done when |
 | --- | --- | --- | --- |
-| 22 Dec 2026 | 09:00–12:00 | 0 Skeleton | Gateway and control answer `/healthz`. Migrations apply. |
+| 22 Dec 2026 | 09:00–12:00 | 0 Skeleton | Public `/healthz` answers through Caddy. Migrations apply. |
 | 22 Dec 2026 | 12:00–21:00 | 1 Gateway contract | Stream and tool call succeed on xAI and Groq through one bearer key. |
-| 23 Dec 2026 | 09:00–15:00 | 2 Routing and breaker | Chaos header still returns 200. Breaker opens and closes in a test. |
-| 23 Dec 2026 | 15:00–21:00 | 3 Budgets and RPM | Tiny `rpm` and `budget_inr` return the right 429. Usage matches the provider. |
-| 24 Dec 2026 | 09:00–13:00 | 4 Guardrails | Phone, email, Aadhaar, PAN stay out of provider calls and logs. One schema repair. |
-| 24 Dec 2026 | 13:00–17:00 | 5 Traces and dashboard | A completion shows on the dashboard without Postgres sitting on the hot path. |
-| 24 Dec 2026 | 17:00–21:00 | 6 Prompt registry and evals | v1 vs v2 across two models. Promote with no redeploy. |
-| 25 Dec 2026 | 09:00–11:30 | 7 Semantic cache | Same team hits. Other team misses. Conflicting neighbors miss. |
-| 25 Dec 2026 | 11:30–14:00 | 8 Refund agent | A refund runs only through the gateway and shows up in traces. |
-| 25 Dec 2026 | 14:00–17:00 | 9 Judge script and deploy | `docker compose up` plus the automated brief checks are green. |
-| 25 Dec 2026 | 17:00–20:00 | 10 Load test, admin, shadow, MCP | Numbers in the README. MCP answers who spent the most yesterday. |
+| 23 Dec 2026 | 09:00–15:00 | 2 Routing and breaker | Chaos returns 200 for `auto` and for a pinned model id. Breaker opens and closes in a test. |
+| 23 Dec 2026 | 15:00–21:00 | 3 Budgets and RPM | Tiny `rpm` and `budget_inr` return the right 429. Stream usage matches the provider. |
+| 24 Dec 2026 | 09:00–13:00 | 4 Guardrails | Phone, email, Aadhaar, PAN stay out of provider calls and logs. Grouped Aadhaar stays Aadhaar. One schema repair. |
+| 24 Dec 2026 | 13:00–17:00 | 5 Traces and dashboard | A completion shows on the dashboard without the trace insert sitting on the hot path. |
+| 24 Dec 2026 | 17:00–21:00 | 6 Prompt registry and evals | v1 vs v2 across two models on the eval team's own budget. Promote with no redeploy. |
+| 25 Dec 2026 | 09:00–11:30 | 7 Semantic cache | Same team hits. Other team misses. An order-id change misses. A redacted message is never stored. |
+| 25 Dec 2026 | 11:30–14:00 | 8 Refund agent | A refund runs only through the gateway. Phone search works from the agent token map. Traces show the token. |
+| 25 Dec 2026 | 14:00–17:00 | 9 Judge script and deploy | Compose is up on the VM. One public origin. Automated brief checks are green. |
+| 25 Dec 2026 | 17:00–20:00 | 10 Load test, admin, shadow, MCP | Tool-stream overhead and cache-lookup p95 are both in the README. MCP answers who spent the most yesterday. |
 
 Slip rule: if a phase misses its window, cut scope inside that phase and keep the date. Phase 10 is the only phase that can shrink to nothing. Phases 0–9 stay on the calendar because they are the scored core. The build is complete at **20:00 IST on 25 December 2026**.
 
@@ -66,16 +75,18 @@ Slip rule: if a phase misses its window, cut scope inside that phase and keep th
 
 The hot path is the work the client waits on, inside the gateway process:
 
-1. Read the bearer key from Redis (fallback to Postgres only on cache miss, then fill Redis).
-2. Redact PII and apply blocked topics in memory.
-3. Check RPM and ₹ / token budget in Redis.
-4. Cache lookup (metadata must match; similarity is only a tie-break).
-5. Pick a provider from the team policy and the breaker.
+1. Read the bearer key from Redis (fallback to Postgres only on snapshot miss, then fill Redis).
+2. Redact PII and apply blocked topics in memory. The scan is one-way.
+3. Check RPM and ₹ / token budget in Redis. Drop expired in-flight holds, then reserve.
+4. Cache lookup, only when the request is eligible. Tool turns, and any text that contains a PII placeholder, skip the embedding and skip pgvector.
+5. Pick a provider from the team policy and the breaker, then pick a model id that provider lists.
 6. Proxy the provider stream to the client, with retry and fallback before the first token.
-7. Reconcile reserved budget to the provider's token counts.
+7. Reconcile the hold to the provider's token counts. Copy `max_tokens` from the reserved output cap on the way out.
 8. Best-effort `XADD` of a redacted trace event, 5 ms budget. On failure, increment `trace_enqueue_dropped` and still return success.
 
-The hot path ends when the gateway closes the client response. The trace worker, Postgres trace insert, eval runner, cache fill, and admin UI are off the path. A down worker cannot stall a completion. The full picture is in [ARCHITECTURE.md](ARCHITECTURE.md).
+The hot path ends when the gateway closes the client response. The trace worker, Postgres trace insert, eval runner, cache fill, and admin UI are off the path. A down worker cannot stall a completion.
+
+A warm tool-bearing request does not touch Postgres. A warm cache-eligible request adds one local embed and one indexed `team_id` nearest-neighbor query. That query is the only Postgres read on that path. The full picture is in [ARCHITECTURE.md](ARCHITECTURE.md), with the overrides in this file.
 
 ## Phases
 
@@ -97,12 +108,15 @@ admin/          later UI
 shared/         provider client, redaction, schemas
 migrations/
 tests/
+deploy/Caddyfile
 docker-compose.yml
 ```
 
-Compose brings up Postgres (pgvector image), Redis, gateway, control, and worker. `.env.example` lists `XAI_API_KEY`, `GROQ_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `TOMATO_EVAL_HOOKS`.
+Compose brings up Postgres (pgvector image), Redis, gateway, control, worker, and Caddy. Every service uses `restart: unless-stopped`. Only Caddy publishes ports, 80 and 443. Gateway, control, and Redis stay on the Docker network.
 
-Exit: `GET /healthz` on gateway and control. Empty migration applies.
+`.env.example` lists `XAI_API_KEY`, `GROQ_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `TOMATO_EVAL_HOOKS`, `PUBLIC_ORIGIN`.
+
+Exit: `GET /healthz` on the public origin returns the gateway check. Control's own `/healthz` is green on the Docker network. Empty migration applies.
 
 ### Phase 1 — Gateway contract (M1, 15)
 
@@ -111,12 +125,13 @@ Exit: `GET /healthz` on gateway and control. Empty migration applies.
 - `POST /v1/chat/completions` non-streaming and streaming.
 - Message roles `system`, `user`, `assistant`, `tool`. Tool definitions and `tool_calls` deltas.
 - Bearer key resolves to a team. Unknown key → 401. Missing key → 401.
-- Provider adapter: `name`, `base_url`, `api_key`, `models[]`, `timeout_s`.
-- Seed two providers. `GET /api/eval/providers` returns their names.
-- `model: "auto"` and any unknown model follow the team default policy (phase 1 policy can be a fixed order: xAI then Groq).
-- A known model stays on that model.
+- Provider adapter: `name`, `base_url`, `api_key`, `models[]`, `default` per policy, `timeout_s`.
+- Seed two providers from current vendor docs. `GET /api/eval/providers` returns their names.
+- Every streaming call sends `stream_options: {"include_usage": true}` and reads `usage` from the final chunk.
+- `model: "auto"` and any unknown model follow the team default policy (phase 1 policy can be a fixed order: xAI then Groq) and send that provider's default model.
+- A known model id is sent only to a provider whose `models` list contains it.
 
-Exit: one scripted stream and one tool round-trip against each provider, through the gateway, with a key created by `POST /api/eval/team`.
+Exit: one scripted stream and one tool round-trip against each provider, through the public origin, with a key created by `POST /api/eval/team`. The stream's stored usage equals the provider usage chunk.
 
 ### Phase 2 — Routing, fallback, breaker (M2, 15)
 
@@ -130,14 +145,33 @@ Team policy is one of `cheapest`, `fastest`, `best_quality`.
 | fastest | Lowest rolling p50 time-to-first-token in Redis. Cold start uses a static seed (Groq first). |
 | best_quality | Static rank seeded from eval scores. xAI first until an eval run writes a rank. |
 
-Fallback chain is the rest of that order.
+Fallback chain is the rest of that order. Each provider config has this shape, filled from current docs when the adapter is written:
+
+```yaml
+provider:
+  models: []          # ids this vendor accepts
+  default:
+    cheapest: <one of models>
+    fastest: <one of models>
+    best_quality: <one of models>
+```
+
+Resolve the outbound model only after the provider is chosen:
+
+1. Drop the provider named by `X-Tomato-Chaos`.
+2. Skip a provider whose breaker is open.
+3. If the requested id is in that provider's `models`, send it.
+4. If the id is `auto`, unknown, or listed only by the other vendor, send this provider's `default` for the team policy.
+
+A known model id still chooses the primary: start with the provider that lists it. The pin is which provider goes first. It is not a license to forward that string to the other vendor.
 
 Retries, same provider, only before the first token reaches the client:
 
 - Retry on provider 429, 5xx, connect error, and timeout.
+- A 400 whose body says the model does not exist retries once with that provider's policy default, then counts as failure for this request and moves on.
 - Max 2 retries. Backoff 200 ms, then 800 ms, plus jitter. Honor `Retry-After` when it is shorter than the remaining deadline.
 - Do not retry other 4xx.
-- After retries, mark that provider failed for this request and call the next one.
+- After retries, mark that provider failed for this request and call the next one, with a model id from step 3 or 4.
 - Once any token was streamed to the client, do not call another provider. Emit an error event and record the trace. A second model would duplicate a partial answer.
 
 Circuit breaker, shared in Redis, key `breaker:<provider>`:
@@ -151,18 +185,20 @@ Circuit breaker, shared in Redis, key `breaker:<provider>`:
 
 Chaos failures are request-scoped. They do not increment breaker counters and they do not write probe state. The header exists so a judge can force a fallback on one call without taking the provider down for the next team.
 
-Exit: with `X-Tomato-Chaos: fail-provider=xai`, a completion still returns 200 from Groq, and the following request without the header still uses xAI when the policy prefers it. Swap the provider name and repeat. A real timeout (short deadline against a black-holed address in tests) trips the breaker; after the cooldown a successful probe closes it.
+Exit: with `X-Tomato-Chaos: fail-provider=xai`, a completion still returns 200 from Groq, and the following request without the header still uses xAI when the policy prefers it. Swap the provider name and repeat. Repeat both with a model id pinned to the failed provider: the answering provider is the other one, and the outbound model id is in that provider's `models` list. A real timeout (short deadline against a black-holed address in tests) trips the breaker; after the cooldown a successful probe closes it.
 
 ### Phase 3 — Budgets and RPM (M3, 10)
 
 **When:** 23 December 2026, 15:00–21:00 IST.
 
 - Per key: requests per minute, sliding window in Redis. Default from the team, overridable by the eval hook's `rpm`.
-- Per team: token budget and `budget_inr` for a rolling 24 h window unless the hook passes a total budget. The eval hook's `budget_inr` is the cap the tests will exhaust, so treat it as the active remaining cap for that team.
-- Before the provider call, reserve a conservative estimate (input tokens from a local count, output cap from `max_tokens` or a default of 512). If the reserve does not fit, return 429 and do not call a provider.
-- After the call, release the reserve and debit the provider's reported `usage.prompt_tokens` and `usage.completion_tokens`.
+- Per team: a token balance and an INR balance. The eval hook's `budget_inr` is the remaining cap the tests will exhaust. It does not refill. A team created from the admin UI refills to its configured cap when a reserve finds `window_start` older than 24 h. Refill runs inside the reserve script. The balance key itself has no TTL.
+- Redis: `budget:<team>:inr` and `budget:<team>:tokens` hold the remaining amounts. `inflight:<team>` is a sorted set, member `request_id`, score `expiry unix ms`. A small hash `inflight:<team>:<request_id>` holds the reserved milli-rupees and tokens.
+- Before the provider call, drop expired holds, then reserve a conservative estimate (input tokens from a local count, output cap from `max_tokens` or a default of 512). Available is `balance - sum(unexpired holds)`. If the reserve does not fit, return 429 and do not call a provider. Expiry is the request deadline plus 30 s. A crashed gateway releases the hold when that score passes, on the next reserve.
+- Copy the reserved output cap into the outbound `max_tokens`.
+- After the call, delete the hold and debit the provider's reported `usage.prompt_tokens` and `usage.completion_tokens`. The trace stores those two numbers.
 - ₹ = input tokens × model input price + output tokens × model output price. Prices live in a table next to the provider config, in INR per 1K tokens.
-- Streaming: reserve up front, reconcile on the final usage chunk. If the provider omits usage, use the local token count and mark `usage_source=estimated` on the trace. Prefer the provider count whenever it is present.
+- Streaming: reserve up front, reconcile on the final usage chunk produced by `stream_options.include_usage`. If that chunk is missing, debit the local token count and mark `usage_source=estimated`. Prefer the provider count whenever it is present.
 - 429 body, OpenAI shape:
 
 ```json
@@ -171,26 +207,30 @@ Exit: with `X-Tomato-Chaos: fail-provider=xai`, a completion still returns 200 f
 
 RPM uses `type` `rate_limit_exceeded`. Include `Retry-After` on RPM 429s.
 
-Exit: a team created with a tiny `rpm` and a tiny `budget_inr` receives 429 with the matching type. A normal call's stored token totals equal the provider usage payload.
+Exit: a team created with a tiny `rpm` and a tiny `budget_inr` receives 429 with the matching type. A normal streaming call's stored token totals equal the provider usage payload. A request that dies at a 1 s deadline leaves a hold; after that hold expires, a later request that fits the remaining balance returns 200.
 
 ### Phase 4 — Guardrails (M5, 12)
 
 **When:** 24 December 2026, 09:00–13:00 IST.
 
-Run on the way in, before cache lookup and before any provider. Persist and log only the redacted text.
+Run on the way in, before cache lookup and before any provider. Persist and log only the redacted text. The gateway replacement is one-way. The refund agent keeps the reversible map, and that map is phase 8.
 
-| Class | Pattern | Replacement |
-| --- | --- | --- |
-| Phone | Indian mobile, optional `+91` or leading `0`, optional spaces | `[PHONE]` |
-| Email | standard mailbox | `[EMAIL]` |
-| Aadhaar | 12 digits, first digit 2–9, optional spaces or hyphens | `[AADHAAR]` |
-| PAN | `[A-Z]{5}[0-9]{4}[A-Z]` | `[PAN]` |
+Scan the raw text once. Keep non-overlapping spans in this priority order: email, then PAN, then Aadhaar, then phone. Aadhaar is matched before the phone pattern, so a 12-digit number written in groups is not consumed as a mobile. Replace each kept span and run the same function over the outbound vendor body, tool results, and the trace payload.
+
+| Priority | Class | Pattern | Replacement |
+| --- | --- | --- | --- |
+| 1 | Email | standard mailbox | `[EMAIL]` |
+| 2 | PAN | `[A-Z]{5}[0-9]{4}[A-Z]` | `[PAN]` |
+| 3 | Aadhaar | 12 digits, first digit 2–9, optional single spaces or hyphens | `[AADHAAR]` |
+| 4 | Phone | Indian mobile, optional `+91` or leading `0`, 10 digits starting 6–9 | `[PHONE]` |
+
+A second pass is stable: `[EMAIL]`, `[PAN]`, `[AADHAAR]`, and `[PHONE]` match none of the four patterns. Numbered agent tokens such as `[PHONE_1]` also match none of them, so the gateway leaves those tokens in place.
 
 Blocked topics come from the team (`blocked_topics` on the eval hook, also editable later). Case-insensitive substring on user and system text. Hit → 400 `policy_violation`, no provider call, no cache write.
 
-JSON schema: when the request sets `response_format` to a JSON schema, buffer the provider output, validate, and on failure send one repair call that includes the schema and the validator errors. Return the repaired body, or the original plus an error field if the repair is still invalid. For `stream: true`, buffer, repair, then emit one clean SSE sequence so the client never sees broken JSON.
+JSON schema: when the request sets `response_format` to a JSON schema, buffer the provider output, validate, and on failure send one repair call that includes the schema and the validator errors. Return the repaired body, or the original plus an error field if the repair is still invalid. For `stream: true`, buffer, repair, then emit one clean SSE sequence so the client never sees broken JSON. The repair call goes through the same redaction.
 
-Exit: a prompt containing a phone, email, Aadhaar, and PAN shows only placeholders in the outbound provider body and in the trace. A blocked topic never reaches a provider. An invalid JSON answer is repaired once.
+Exit: a prompt containing a phone, email, Aadhaar, and PAN shows only placeholders in the outbound provider body and in the trace. An Aadhaar written as four-digit groups is stored as `[AADHAAR]`. A blocked topic never reaches a provider. An invalid JSON answer is repaired once.
 
 ### Phase 5 — Traces and dashboard (M7, 10)
 
@@ -201,8 +241,8 @@ Stream `traces`, `MAXLEN ~ 100000`. Worker batches inserts.
 One row per request:
 
 - `request_id`, `team_id`, `key_id`
-- `requested_model`, `policy`, `provider`, `fallback_from`
-- `prompt_tokens`, `completion_tokens`, `inr`
+- `requested_model`, `outbound_model`, `policy`, `provider`, `fallback_from`
+- `prompt_tokens`, `completion_tokens`, `inr`, `usage_source`
 - `latency_ms`, `ttft_ms`
 - `cache_hit`, `pii_redactions`, `breaker_bypassed`
 - `status`, `error_type`
@@ -217,7 +257,7 @@ Dashboard queries, served by control:
 
 A single HTML page is enough. Charts can be a table.
 
-Exit: one completion produces one trace without the client latency depending on Postgres. The dashboard shows that call under the right team.
+Exit: one completion produces one trace without the client latency depending on the trace insert. The dashboard shows that call under the right team, with token totals from the provider usage chunk.
 
 ### Phase 6 — Prompt registry and evals (M6, 12)
 
@@ -232,37 +272,45 @@ Tables: `prompts`, `prompt_versions`, `eval_datasets`, `eval_cases`, `eval_runs`
 Eval run, one job:
 
 - Input: dataset id, prompt version A, prompt version B, two model ids.
-- The runner calls the gateway with the eval team's key (so guardrails, budgets, and traces apply).
+- Seed an eval team whose key is used only by the runner. Give that team a high `budget_inr` and a high token cap. Judge teams created by `POST /api/eval/team` are never reused for these runs.
+- The runner calls the gateway with the eval team's key (so guardrails, budgets, and traces apply). Each model id is sent only if a provider lists it; otherwise the runner sends `auto`.
 - Record accuracy (exact match against `expected`, or a judge prompt if expected is absent), latency, and ₹ for each case.
 - Store a comparison row: accuracy, mean latency, total ₹, per version, per model.
 
-Exit: v1 and v2 of one prompt run on xAI and Groq. Promoting v2 changes the next gateway call with no redeploy.
+Exit: v1 and v2 of one prompt run on xAI and Groq. Promoting v2 changes the next gateway call with no redeploy. The eval team's balance still covers a second run.
 
 ### Phase 7 — Semantic cache (M4, 8)
 
 **When:** 25 December 2026, 09:00–11:30 IST.
 
+FastEmbed is loaded during gateway startup. The image contains the model weights, so the first lookup does not download anything.
+
 Cache only when all of these hold:
 
 - Temperature is 0 or omitted.
 - The request has no `tools`.
+- The redacted text contains no `[PHONE]`, `[EMAIL]`, `[AADHAAR]`, `[PAN]`, or numbered agent token.
 - The response finished with assistant text, not a tool call and not an error.
 - The team allows caching (default on, TTL default 10 minutes).
 
-Entry identity, all exact:
+A request that fails any of those checks is a miss. It does not call the embedder and it does not query pgvector. Tool traffic and redacted traffic therefore stay off Postgres.
+
+Entry identity, all exact, before similarity counts:
 
 - `team_id`
 - policy or pinned model
 - system-prompt hash (or prompt version id)
-- tool-schema hash (always empty in v1, since tool calls are uncached)
 - response-schema hash
-- redacted message embedding
 
-A hit also requires cosine similarity at or above the team threshold (default **0.97**). A neighbor above the threshold whose stored answer differs from the top hit is a miss. That is the wrong-answer brake: similar questions with different answers do not get served.
+Serve a row only when all of the following are also true:
 
-Namespace every vector by `team_id`. Replay a hit as a normal completion, including SSE. Set `cache_hit=true` on the trace. Cache writes happen after the response, on the worker side or as a background task that cannot fail the request.
+- Cosine similarity of the top hit is at least the team threshold (default **0.97**).
+- Token-set Jaccard of the redacted user text against the stored user text is at least **0.98**. An order id, amount, or name change fails this check even when the embeddings are close.
+- If the second neighbor also clears 0.97 and its answer text differs from the top hit, the lookup is a miss.
 
-Exit: the same redacted question twice for one team is a hit. The same question for another team is a miss. A question that shares most words but has a different stored answer is a miss. Hit rate shows on the dashboard.
+Namespace every vector by `team_id`. The cache row stores `prompt_tokens`, `completion_tokens`, and `inr` from the provider call that produced it. A hit reserves that stored cost, replays the completion as a normal JSON body or as SSE, then reconciles the hold to those stored figures and sets `cache_hit=true`. Cache writes happen after the response, on the worker side or as a background task that cannot fail the request.
+
+Exit: the same redacted question twice for one team is a hit, and the second trace's token totals equal the stored provider usage. The same question for another team is a miss. "Refund order 1001" does not hit a stored "refund order 1002". A question that contained a phone is a miss on both calls. Hit rate shows on the dashboard.
 
 ### Phase 8 — Refund agent (M8, 8)
 
@@ -273,34 +321,47 @@ Mock orders in Postgres: `id`, `customer_name`, `phone`, `email`, `amount_inr`, 
 Tools, executed only inside the agent:
 
 - `get_order(order_id)`
-- `search_orders(phone)` — phone is redacted by the gateway on the model side; the agent passes the raw id from the user into the tool locally, and only the model transcript goes through the gateway
+- `search_orders(phone)`
 - `issue_refund(order_id, reason)` — writes the mock row
 - `get_refund_policy()`
 
+The operator talks to the agent, so the agent sees the raw phone before the gateway does. For each request the agent:
+
+1. Copies the user message and replaces each sensitive span with a numbered token (`[PHONE_1]`, `[EMAIL_1]`). The map `{token → raw}` stays in memory for that request only.
+2. Sends the tokenized messages to the gateway. Gateway patterns do not match those tokens, so the vendor body and the trace keep the token.
+3. When the model calls `search_orders` with `[PHONE_1]`, substitutes the raw phone from the map and queries the mock table.
+4. Masks phone and email on the tool result before that result goes back through the gateway. The model receives `order_id`, `status`, `amount_inr`, and `refundable`.
+
+The map is never written to logs, Redis, Postgres, or the trace. The gateway remains the one-way backstop for any span the agent left raw.
+
 The agent loop is tool-calling against `POST /v1/chat/completions` on the gateway. It has its own team and key. It never holds `XAI_API_KEY` or `GROQ_API_KEY`.
 
-Exit: "refund order 1001" returns a decision grounded in the mock row, and the dashboard shows the agent's traces (model calls, tokens, ₹, provider).
+Exit: "refund order 1001" returns a decision grounded in the mock row, and the dashboard shows the agent's traces (model calls, tokens, ₹, provider). A phone search finds the seeded order. The outbound provider body and the trace contain `[PHONE_1]`, not the digits.
 
 ### Phase 9 — Judge script and deploy
 
 **When:** 25 December 2026, 14:00–17:00 IST. Mandatory scope ends here.
 
-Automated tests in `tests/` that mirror the brief:
+Automated tests in `tests/` hit `PUBLIC_ORIGIN` only:
 
 - stream and tools
 - unknown model and `auto`
 - chaos for each provider name, response still 200
+- chaos with a model id pinned to the failed provider, response still 200, outbound model id belongs to the provider that answered
 - rpm 429 and budget 429
-- usage equals provider usage
+- streaming usage equals provider usage
+- an expired in-flight hold no longer blocks a fitting request
 - PII absent from the recorded outbound body
+- a grouped Aadhaar is `[AADHAAR]`, not `[PHONE]`
 - blocked topic
 - schema repair
-- cache isolation
+- cache isolation, exact-text hit, order-id miss, redacted-text miss
 - prompt promote
-- eval comparison has both versions and both models
+- eval comparison has both versions and both models, on the eval team's key
 - trace row exists and the dashboard query returns it
+- `POST /v1/chat/completions` and `POST /api/eval/team` both answer on the same origin
 
-`docker compose up` is the deploy. README keeps the intro section and gains a run section: env vars, hook flag, provider names, and later the load-test numbers.
+`docker compose up` on the VM is the deploy. Caddy is the public listener. README keeps the intro section and gains a run section: public origin, env vars, hook flag, provider names, the model-default table, and later the two load-test numbers. Vendor keys stay in the host `.env`.
 
 ### Phase 10 — Load test, admin, shadow, MCP
 
@@ -308,24 +369,24 @@ Automated tests in `tests/` that mirror the brief:
 
 In this order:
 
-1. **G2 load test.** 50 concurrent streams against a local mock provider that yields one token and sleeps 0. Measure gateway overhead as `client_ttfb - mock_handler_time` and end-to-end minus mock time. Target p95 under 50 ms. Put the command and the numbers in the README. If p95 misses, the first levers are Redis pipelining for auth+rpm+budget and skipping pgvector on the measured path.
+1. **G2 load test.** 50 concurrent streams against a local mock provider that yields one token and sleeps 0. Each request includes a dummy tool definition, so the gateway skips the embedder and pgvector. Measure gateway overhead as `client_ttfb - mock_handler_time`. Target p95 under 50 ms. Publish a second line for the p95 of one cache-eligible lookup (embed plus the team-scoped query), with no 50 ms claim on that line. Put the command and both numbers in the README. If the tool-stream p95 misses, the lever is Redis pipelining for auth, RPM, and budget. The measured path already excludes pgvector because of the tool definition.
 2. **G1 admin UI.** Teams, create key, set budget, set policy, set blocked topics, promote a prompt. Read-only is acceptable if time is short.
-3. **G3 shadow.** Policy field `shadow_model`. Gateway fires a non-blocking copy at the candidate, does not stream it to the client, and the worker writes a comparison (output length, latency, ₹).
+3. **G3 shadow.** Policy field `shadow_model`. After the client response is closed, the gateway fires a non-blocking copy at the provider that lists `shadow_model`, using that id or that provider's policy default. The client never sees the shadow body. The worker writes a comparison (output length, latency, ₹).
 4. **Bonus MCP.** A small MCP server with one tool, `top_spend(day)`, answering "which team spent the most yesterday?" from the trace table. This is the cheapest +30. Hindi PII and online A/B wait until that tool works.
 
 ## Walkthrough answers
 
 **Where does the hot path end?**
-At the last byte of the client response. Auth, guardrails, RPM, budget reserve, routing, and the provider proxy are on it. The Redis `XADD` is attempted with a 5 ms budget and cannot fail the call. Trace insert, eval, cache fill, and the admin UI are off it.
+At the last byte of the client response. Auth, guardrails, RPM, the budget hold, routing, model resolution, and the provider proxy are on it. Tool turns and redacted texts skip the cache. Cache-eligible turns add one local embed and one indexed query before the provider call. The Redis `XADD` is attempted with a 5 ms budget and cannot fail the call. Trace insert, eval, cache fill, and the admin UI are off it.
 
 **How does the circuit breaker open and close?**
-It opens per provider when a 30 s window has at least 5 outcomes and a failure rate of at least 50% (429, 5xx, timeout, connect error). It stays open 30 s, doubling to 5 min. Then a single probe runs. Success closes and clears the window. Failure reopens. Chaos headers never touch these counters.
+It opens per provider when a 30 s window has at least 5 outcomes and a failure rate of at least 50% (429, 5xx, timeout, connect error). It stays open 30 s, doubling to 5 min. Then a single probe runs. Success closes and clears the window. Failure reopens. Chaos headers never touch these counters. Fallback always sends a model id the next provider lists.
 
 **How do you stop the cache from serving a wrong answer?**
-Team id, model/policy, prompt hash, and schema hash must match exactly. Tool turns are never cached. Temperature must be 0. Similarity must clear 0.97. If another neighbor over the threshold has a different answer, the lookup is a miss.
+Team id, model or policy, system-prompt hash, and response-schema hash must match exactly. Tool turns are never cached. Temperature must be 0 or omitted. Any PII placeholder is a miss and is not stored. Cosine similarity must clear 0.97, and the token-set Jaccard of the redacted user text must clear 0.98, so an order id or amount change misses. If a second neighbor also clears 0.97 and its answer differs, the lookup is a miss.
 
 **What breaks first at 10× traffic?**
-Provider quotas. Both vendors will 429 before Postgres does, because the gateway does not read Postgres on a warm request. The breaker then shifts traffic onto the surviving provider, which 429s next. After that, a single gateway process saturates on SSE fan-out, and the trace stream backs up inside Redis until `MAXLEN` trims it. Clients see 429s from RPM and budgets, not unbounded queues. The fix at that point is more gateway replicas plus a lower reserve on the expensive model, not a bigger database.
+On tool and agent traffic, vendor quota breaks first. That traffic never touches Postgres. The breaker shifts it onto the surviving provider, which 429s next. After that, one gateway process saturates on SSE fan-out, and the trace stream backs up inside Redis until `MAXLEN` trims it. Cache-eligible traffic is the exception: each request pays one local embed and one indexed `team_id` query, and at 10× of that traffic the embedder saturates before Postgres. The lever is more gateway replicas, each with the local model already loaded, plus a cheaper primary in the team policy. Clients see 429s from RPM and budgets, not an unbounded in-memory queue.
 
 ## Out of scope for the first demo
 
@@ -334,19 +395,20 @@ Provider quotas. Both vendors will 429 before Postgres does, because the gateway
 - Hindi PII, until the bonus slot is free.
 - A second vector database. pgvector is the cache.
 - Signing commits. This clone has `commit.gpgsign=false` locally because the SSH passphrase is unavailable.
+- Hosting on Vercel. The process set needs a VM that can run Postgres, Redis, and the workers.
 
 ## Build order on one page
 
 | Phase | Finish | Work |
 | --- | --- | --- |
-| 0 | 22 Dec, 12:00 | Compose, migrations, health. |
-| 1 | 22 Dec, 21:00 | Chat completions, stream, tools, two providers, bearer keys, `auto`. |
-| 2 | 23 Dec, 15:00 | Policies, retry, fallback, breaker, chaos header. |
-| 3 | 23 Dec, 21:00 | RPM, ₹ and token budgets, provider usage reconcile, 429s. |
-| 4 | 24 Dec, 13:00 | PII, blocked topics, one schema repair. |
+| 0 | 22 Dec, 12:00 | Compose, Caddy on 443, migrations, health. |
+| 1 | 22 Dec, 21:00 | Chat completions, stream with usage, tools, two providers, bearer keys, `auto`. |
+| 2 | 23 Dec, 15:00 | Policies, per-provider model defaults, retry, fallback, breaker, chaos header. |
+| 3 | 23 Dec, 21:00 | RPM, INR and token balances, expiring holds, provider usage reconcile, 429s. |
+| 4 | 24 Dec, 13:00 | Priority PII scan, blocked topics, one schema repair. |
 | 5 | 24 Dec, 17:00 | Async traces and the p50 / p95 / error / spend page. |
-| 6 | 24 Dec, 21:00 | Prompt versions, eval v1 vs v2 on two models, promote. |
-| 7 | 25 Dec, 11:30 | Semantic cache with the wrong-answer brake. |
-| 8 | 25 Dec, 14:00 | Refund agent through the gateway only. |
-| 9 | 25 Dec, 17:00 | Judge tests and README run steps. |
-| 10 | 25 Dec, 20:00 | Load-test numbers, admin UI, shadow, MCP spend tool. |
+| 6 | 24 Dec, 21:00 | Prompt versions, eval v1 vs v2 on the eval team's budget, promote. |
+| 7 | 25 Dec, 11:30 | Semantic cache: Jaccard gate, no PII rows, stored usage on a hit. |
+| 8 | 25 Dec, 14:00 | Refund agent, request-scoped token map, gateway-only vendor calls. |
+| 9 | 25 Dec, 17:00 | Judge tests against one public origin. README run steps. |
+| 10 | 25 Dec, 20:00 | Tool-stream overhead, cache-lookup p95, admin UI, shadow, MCP spend tool. |
