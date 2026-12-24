@@ -1,6 +1,6 @@
 # Tomato AI Platform — architecture
 
-This is the design the roadmap builds. Scheduling lives in [roadmap.md](roadmap.md). The build finishes on 25 December 2026.
+This is the design the roadmap builds. Scheduling lives in [roadmap.md](roadmap.md). The build finishes at midnight on 26 December 2026.
 
 Tomato's 40 product teams stop calling LLM vendors themselves. They call one OpenAI-compatible gateway with a team API key. The gateway routes, falls back, caches, redacts, enforces budgets, and emits a trace. A control plane holds teams, keys, policies, and prompts. A refund agent is the proof that a real tool-using app can live entirely behind the gateway.
 
@@ -43,6 +43,8 @@ flowchart LR
 
   XAI[xAI API]
   Groq[Groq API]
+  Sarvam[Sarvam API]
+  OpenAI[OpenAI API]
 
   Teams -->|Bearer key<br/>POST /v1/chat/completions| GW
   Agent -->|Bearer key, tools| GW
@@ -52,6 +54,8 @@ flowchart LR
 
   GW --> XAI
   GW --> Groq
+  GW --> Sarvam
+  GW --> OpenAI
   GW <--> RD
   CP <--> PG
   CP -->|publish snapshots| RD
@@ -63,7 +67,7 @@ flowchart LR
   CP --> EV
 ```
 
-Callers never receive a vendor key. xAI and Groq credentials stay in the gateway process environment. The refund agent is just another caller with its own team key.
+Callers never receive a vendor key. xAI, Groq, Sarvam, and OpenAI credentials stay in the gateway process environment. The refund agent is just another caller with its own team key.
 
 Four boundaries matter:
 
@@ -111,7 +115,7 @@ flowchart TB
 | `control` | `:8081` | Teams, keys, policies, prompts, eval-hook routes, dashboard queries, HTML admin | Sit on the chat hot path |
 | `trace-worker` | none | Consume Redis stream `traces`, batch-insert Postgres, write cache rows after the response | Block the gateway, call vendors |
 | `eval-runner` | none | Background comparison jobs | Bypass the gateway when it scores a prompt |
-| `refund-agent` | `:8090` | Tool loop and the mock orders API it exposes to a human | Hold `XAI_API_KEY` or `GROQ_API_KEY` |
+| `refund-agent` | `:8090` | Tool loop and the mock orders API it exposes to a human | Hold `XAI_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`, or `OPENAI_API_KEY` |
 | `admin` | via control | Pages for teams, keys, budgets, policies, prompt promote | Become a second source of truth |
 
 `GET /healthz` on gateway and control checks process liveness. `GET /readyz` also checks Redis (gateway) or Postgres (control).
@@ -285,7 +289,7 @@ flowchart LR
   G -.-> I
 ```
 
-Gateway overhead for the load test is client time minus provider time. The mock provider used on 25 December records its own handler time so the subtraction is honest. Embedding time is counted in overhead because the model runs in-process. That is why the cache threshold check is a single indexed query filtered by `team_id`, and why tool turns skip the embedding entirely.
+Gateway overhead for the load test is client time minus provider time. The mock provider used on 26 December records its own handler time so the subtraction is honest. Embedding time is counted in overhead because the model runs in-process. That is why the cache threshold check is a single indexed query filtered by `team_id`, and why tool turns skip the embedding entirely.
 
 ## 5. Routing, retries, circuit breaker
 
@@ -520,23 +524,45 @@ body, all optional: rpm, budget_inr, blocked_topics
 response: {"api_key": "tomato_..."}
 
 GET /api/eval/providers
-response: {"providers": ["xai", "groq"]}
+response: {"providers": ["xai", "groq", "sarvam", "openai"]}
 ```
 
 The strings in `providers` are the only legal values for `X-Tomato-Chaos: fail-provider=<name>`.
 
 ## 13. External providers
 
-Both vendors speak the OpenAI chat API, so the gateway has one HTTP client parameterized by name, base URL, key, timeout, and model list.
+All four vendors speak the OpenAI chat API, so the gateway has one HTTP client parameterized by name, base URL, key, timeout, and model list. Sarvam also accepts `api-subscription-key`; the gateway sends `Authorization: Bearer` on every vendor call.
 
 | Chaos name | Base URL | Credential | Role in default policy |
 | --- | --- | --- | --- |
 | `xai` | `https://api.x.ai/v1` | `XAI_API_KEY` | `best_quality` primary until evals say otherwise |
 | `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `fastest` cold-start primary |
+| `sarvam` | `https://api.sarvam.ai/v2` | `SARVAM_API_KEY` | Next in the policy order after xAI and Groq |
+| `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | Last in the cold-start order |
 
-Model ids are read from config at startup, copied from current vendor docs when the gateway is implemented. A model id the config knows is pinned. Anything else, including `auto`, is the team policy.
+A model id the config knows is pinned to the provider that lists it. Anything else, including `auto`, is the team policy. Fallback walks the remaining providers and sends each one its own default for that policy.
 
-A third provider is a new config row plus a name in `GET /api/eval/providers`. The routing and breaker code stays the same.
+xAI and Groq model ids are copied from their docs when the gateway is implemented. Sarvam and OpenAI use the chat ids below, taken from their docs on 25 December 2026. Speech, embedding, image, and decision-only ids are not in the gateway catalog. Sarvam prices are ₹ per 1M tokens. OpenAI prices are USD per 1M tokens; the gateway converts them with `USD_INR` from the environment into ₹ per 1K.
+
+| Provider | Model id | Default for | Input / output per 1M |
+| --- | --- | --- | --- |
+| `sarvam` | `sarvam-105b` | `cheapest`, `best_quality` | ₹10 / ₹25 |
+| `sarvam` | `sarvam-105b-conversations` | | ₹10 / ₹25 |
+| `sarvam` | `glm5.3-flash` | | ₹13.5 / ₹45 |
+| `sarvam` | `gemma4` | | ₹35 / ₹90 |
+| `sarvam` | `deepseekv4.1-flash-1214` | | ₹14 / ₹55 |
+| `sarvam` | `deepseekv4.1-flash-1017` | | ₹14 / ₹55 |
+| `sarvam` | `deepseekv4.1-flash-1017-interactive` | `fastest` | same checkpoint, high-throughput deploy |
+| `sarvam` | `glm5.3` | | ₹126 / ₹390 |
+| `sarvam` | `qwen38-27b` | | ₹18 / ₹230 |
+| `openai` | `gpt-6-luna` | `cheapest` | $0.10 / $0.50 |
+| `openai` | `gpt-6.1-terra` | `fastest` | $1 / $5 |
+| `openai` | `gpt-6.2-sol` | | $2 / $10 |
+| `openai` | `gpt-6.3-astra` | `best_quality` | $8 / $40 |
+
+`deepseekv4-pro` and `kimi-k3.1-pro` are Sarvam provisioned-throughput models and are left out. A key without that entitlement is rejected.
+
+Another provider is a new config row plus a name in `GET /api/eval/providers`. The routing and breaker code stays the same.
 
 Shadow traffic (phase 10) adds `shadow_model` on the policy. After the client response is closed, the gateway sends a copy to that model and the worker stores latency and ₹ beside the primary. The client never sees the shadow body.
 
@@ -554,10 +580,10 @@ flowchart TB
     C --> ER[eval-runner]
     C --> AG[refund-agent]
   end
-  GW --> Internet[xAI and Groq]
+  GW --> Internet[xAI, Groq, Sarvam, OpenAI]
 ```
 
-`.env` supplies `DATABASE_URL`, `REDIS_URL`, `XAI_API_KEY`, `GROQ_API_KEY`, and `TOMATO_EVAL_HOOKS`. The load test on 25 December adds a compose profile that points the gateway at an in-network mock provider so vendor time can be subtracted.
+`.env` supplies `DATABASE_URL`, `REDIS_URL`, `XAI_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`, `OPENAI_API_KEY`, `USD_INR`, and `TOMATO_EVAL_HOOKS`. The load test on 26 December adds a compose profile that points the gateway at an in-network mock provider so vendor time can be subtracted.
 
 Gateway replicas, if the overhead test needs them, share Redis and have no sticky session. SSE connections are long-lived and stick to the replica that accepted them; the next request may land anywhere.
 

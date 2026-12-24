@@ -1,6 +1,6 @@
 # Tomato AI Platform — solution roadmap
 
-Hackathon build plan for the internal LLM gateway. The build starts 22 December 2026 and finishes on **25 December 2026, 20:00 IST**. Mandatory work (phases 0–9) is done by 17:00 that day. Phase 10 uses the remaining window.
+Hackathon build plan for the internal LLM gateway. The build starts **25 December 2026, 13:00 IST** (after noon) and finishes at **midnight on 26 December 2026**. Mandatory work (phases 0–9) is done by 23:00 that night. Phase 10 uses the last hour. The night of the 25th, 23:00–08:00, is off the clock.
 
 Points decide the order: ship the contract and the chaos tests first, then the features judges can see in a trace. Service boundaries, data flow, and diagrams live in [ARCHITECTURE.md](ARCHITECTURE.md). Where this roadmap and that document disagree on the public ingress, fallback model choice, budget holds, cache hit rule, or the refund-agent token map, this roadmap wins.
 
@@ -17,7 +17,7 @@ Times below are IST.
 | Control data | Postgres 16 + pgvector | Teams, keys, policies, prompts, evals, traces, and embeddings in one database. |
 | Hot-path state | Redis | API-key cache, RPM, budget balances, in-flight holds, circuit breaker, trace stream. |
 | Queue | Redis Streams | Trace emit is one `XADD`. No extra broker. |
-| Providers | xAI (`https://api.x.ai/v1`, `XAI_API_KEY`) and Groq (`https://api.groq.com/openai/v1`, `GROQ_API_KEY`) | Both speak the OpenAI chat API, so one HTTP adapter serves both. Chaos names: `xai`, `groq`. Each provider has its own model list and a default model per policy. Confirm model ids from current docs at implementation time. |
+| Providers | xAI (`https://api.x.ai/v1`, `XAI_API_KEY`), Groq (`https://api.groq.com/openai/v1`, `GROQ_API_KEY`), Sarvam (`https://api.sarvam.ai/v2`, `SARVAM_API_KEY`), OpenAI (`https://api.openai.com/v1`, `OPENAI_API_KEY`) | All four speak the OpenAI chat API, so one HTTP adapter serves them. Chaos names: `xai`, `groq`, `sarvam`, `openai`. Each provider has its own model list and a default model per policy. |
 | Embeddings | Local model (FastEmbed, MiniLM-class), weights baked into the image | Keeps cache off a third vendor and inside the team boundary. Loaded at gateway startup. |
 | Admin UI | Thin server-rendered pages on `control` first; richer UI only if time remains | G1 is real, but the APIs are the score. |
 
@@ -51,25 +51,25 @@ X-Tomato-Chaos: fail-provider=<name>
 - `GET /api/eval/providers` returns `{"providers": ["<name>", ...]}`: the names the chaos header accepts.
 - Any model name the gateway does not know (judges send `"model": "auto"`) routes by the team's policy.
 
-Our provider names are `xai` and `groq`. A known model id selects the provider that lists it. Fallback sends the next provider's default model for the team policy.
+Our provider names are `xai`, `groq`, `sarvam`, and `openai`. A known model id selects the provider that lists it. Fallback sends the next provider's default model for the team policy.
 
 ## Schedule
 
 | Day | Window (IST) | Phases | Done when |
 | --- | --- | --- | --- |
-| 22 Dec 2026 | 09:00–12:00 | 0 Skeleton | Public `/healthz` answers through Caddy. Migrations apply. |
-| 22 Dec 2026 | 12:00–21:00 | 1 Gateway contract | Stream and tool call succeed on xAI and Groq through one bearer key. |
-| 23 Dec 2026 | 09:00–15:00 | 2 Routing and breaker | Chaos returns 200 for `auto` and for a pinned model id. Breaker opens and closes in a test. |
-| 23 Dec 2026 | 15:00–21:00 | 3 Budgets and RPM | Tiny `rpm` and `budget_inr` return the right 429. Stream usage matches the provider. |
-| 24 Dec 2026 | 09:00–13:00 | 4 Guardrails | Phone, email, Aadhaar, PAN stay out of provider calls and logs. Grouped Aadhaar stays Aadhaar. One schema repair. |
-| 24 Dec 2026 | 13:00–17:00 | 5 Traces and dashboard | A completion shows on the dashboard without the trace insert sitting on the hot path. |
-| 24 Dec 2026 | 17:00–21:00 | 6 Prompt registry and evals | v1 vs v2 across two models on the eval team's own budget. Promote with no redeploy. |
-| 25 Dec 2026 | 09:00–11:30 | 7 Semantic cache | Same team hits. Other team misses. An order-id change misses. A redacted message is never stored. |
-| 25 Dec 2026 | 11:30–14:00 | 8 Refund agent | A refund runs only through the gateway. Phone search works from the agent token map. Traces show the token. |
-| 25 Dec 2026 | 14:00–17:00 | 9 Judge script and deploy | Compose is up on the VM. One public origin. Automated brief checks are green. |
-| 25 Dec 2026 | 17:00–20:00 | 10 Load test, admin, shadow, MCP | Tool-stream overhead and cache-lookup p95 are both in the README. MCP answers who spent the most yesterday. |
+| 25 Dec 2026 | 13:00–14:30 | 0 Skeleton | Public `/healthz` answers through Caddy. Migrations apply. |
+| 25 Dec 2026 | 14:30–19:30 | 1 Gateway contract | Stream and tool call succeed on xAI and Groq through one bearer key. |
+| 25 Dec 2026 | 19:30–23:00 | 2 Routing and breaker | Chaos returns 200 for `auto` and for a pinned model id. Breaker opens and closes in a test. |
+| 26 Dec 2026 | 08:00–11:00 | 3 Budgets and RPM | Tiny `rpm` and `budget_inr` return the right 429. Stream usage matches the provider. |
+| 26 Dec 2026 | 11:00–13:30 | 4 Guardrails | Phone, email, Aadhaar, PAN stay out of provider calls and logs. Grouped Aadhaar stays Aadhaar. One schema repair. |
+| 26 Dec 2026 | 13:30–16:00 | 5 Traces and dashboard | A completion shows on the dashboard without the trace insert sitting on the hot path. |
+| 26 Dec 2026 | 16:00–18:30 | 6 Prompt registry and evals | v1 vs v2 across two models on the eval team's own budget. Promote with no redeploy. |
+| 26 Dec 2026 | 18:30–20:00 | 7 Semantic cache | Same team hits. Other team misses. An order-id change misses. A redacted message is never stored. |
+| 26 Dec 2026 | 20:00–21:30 | 8 Refund agent | A refund runs only through the gateway. Phone search works from the agent token map. Traces show the token. |
+| 26 Dec 2026 | 21:30–23:00 | 9 Judge script and deploy | Compose is up on the VM. One public origin. Automated brief checks are green. |
+| 26 Dec 2026 | 23:00–24:00 | 10 Load test, admin, shadow, MCP | Tool-stream overhead and cache-lookup p95 are both in the README. MCP answers who spent the most yesterday. |
 
-Slip rule: if a phase misses its window, cut scope inside that phase and keep the date. Phase 10 is the only phase that can shrink to nothing. Phases 0–9 stay on the calendar because they are the scored core. The build is complete at **20:00 IST on 25 December 2026**.
+Slip rule: if a phase misses its window, cut scope inside that phase and keep the clock. Phase 10 is the only phase that can shrink to nothing. Phases 0–9 stay on the calendar because they are the scored core. The build is complete at **midnight on 26 December 2026**.
 
 ## Where the hot path ends
 
@@ -94,7 +94,7 @@ Each phase has a window and an exit check. Do not start the next phase with the 
 
 ### Phase 0 — Skeleton
 
-**When:** 22 December 2026, 09:00–12:00 IST.
+**When:** 25 December 2026, 13:00–14:30 IST.
 
 Layout:
 
@@ -114,28 +114,28 @@ docker-compose.yml
 
 Compose brings up Postgres (pgvector image), Redis, gateway, control, worker, and Caddy. Every service uses `restart: unless-stopped`. Only Caddy publishes ports, 80 and 443. Gateway, control, and Redis stay on the Docker network.
 
-`.env.example` lists `XAI_API_KEY`, `GROQ_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `TOMATO_EVAL_HOOKS`, `PUBLIC_ORIGIN`.
+`.env.example` lists `XAI_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`, `OPENAI_API_KEY`, `USD_INR`, `DATABASE_URL`, `REDIS_URL`, `TOMATO_EVAL_HOOKS`, `PUBLIC_ORIGIN`.
 
 Exit: `GET /healthz` on the public origin returns the gateway check. Control's own `/healthz` is green on the Docker network. Empty migration applies.
 
 ### Phase 1 — Gateway contract (M1, 15)
 
-**When:** 22 December 2026, 12:00–21:00 IST.
+**When:** 25 December 2026, 14:30–19:30 IST.
 
 - `POST /v1/chat/completions` non-streaming and streaming.
 - Message roles `system`, `user`, `assistant`, `tool`. Tool definitions and `tool_calls` deltas.
 - Bearer key resolves to a team. Unknown key → 401. Missing key → 401.
 - Provider adapter: `name`, `base_url`, `api_key`, `models[]`, `default` per policy, `timeout_s`.
-- Seed two providers from current vendor docs. `GET /api/eval/providers` returns their names.
+- Seed four providers from the catalog below. `GET /api/eval/providers` returns `xai`, `groq`, `sarvam`, `openai`.
 - Every streaming call sends `stream_options: {"include_usage": true}` and reads `usage` from the final chunk.
-- `model: "auto"` and any unknown model follow the team default policy (phase 1 policy can be a fixed order: xAI then Groq) and send that provider's default model.
+- `model: "auto"` and any unknown model follow the team default policy (phase 1 policy can be a fixed order: xAI, Groq, Sarvam, OpenAI) and send that provider's default model.
 - A known model id is sent only to a provider whose `models` list contains it.
 
 Exit: one scripted stream and one tool round-trip against each provider, through the public origin, with a key created by `POST /api/eval/team`. The stream's stored usage equals the provider usage chunk.
 
 ### Phase 2 — Routing, fallback, breaker (M2, 15)
 
-**When:** 23 December 2026, 09:00–15:00 IST.
+**When:** 25 December 2026, 19:30–23:00 IST.
 
 Team policy is one of `cheapest`, `fastest`, `best_quality`.
 
@@ -145,16 +145,37 @@ Team policy is one of `cheapest`, `fastest`, `best_quality`.
 | fastest | Lowest rolling p50 time-to-first-token in Redis. Cold start uses a static seed (Groq first). |
 | best_quality | Static rank seeded from eval scores. xAI first until an eval run writes a rank. |
 
-Fallback chain is the rest of that order. Each provider config has this shape, filled from current docs when the adapter is written:
+Fallback chain is the rest of that order. Sarvam and OpenAI use the ids and defaults below. Prices are the vendor list price: Sarvam in ₹ per 1M tokens, OpenAI in USD per 1M tokens. The gateway stores ₹ per 1K. Sarvam divides by 1000. OpenAI multiplies by `USD_INR` from the environment, then divides by 1000. xAI and Groq ids are still copied from their docs at implementation time; their policy roles stay `best_quality` (xAI, until an eval writes a rank) and `fastest` cold start (Groq).
 
 ```yaml
-provider:
-  models: []          # ids this vendor accepts
+sarvam:                          # https://api.sarvam.ai/v2  Bearer SARVAM_API_KEY
+  models:
+    - sarvam-105b                # ₹10 / ₹25 per 1M
+    - sarvam-105b-conversations  # ₹10 / ₹25 per 1M
+    - glm5.3-flash               # ₹13.5 / ₹45 per 1M
+    - gemma4                     # ₹35 / ₹90 per 1M
+    - deepseekv4.1-flash-1214    # ₹14 / ₹55 per 1M
+    - deepseekv4.1-flash-1017    # ₹14 / ₹55 per 1M
+    - deepseekv4.1-flash-1017-interactive  # high-throughput deploy of the 1017 checkpoint
+    - glm5.3                     # ₹126 / ₹390 per 1M
+    - qwen38-27b                 # ₹18 / ₹230 per 1M
   default:
-    cheapest: <one of models>
-    fastest: <one of models>
-    best_quality: <one of models>
+    cheapest: sarvam-105b
+    fastest: deepseekv4.1-flash-1017-interactive
+    best_quality: sarvam-105b
+openai:                          # https://api.openai.com/v1  Bearer OPENAI_API_KEY
+  models:
+    - gpt-6-luna                 # $0.10 / $0.50 per 1M
+    - gpt-6.1-terra              # $1 / $5 per 1M
+    - gpt-6.2-sol                # $2 / $10 per 1M
+    - gpt-6.3-astra              # $8 / $40 per 1M
+  default:
+    cheapest: gpt-6-luna
+    fastest: gpt-6.1-terra
+    best_quality: gpt-6.3-astra
 ```
+
+Speech, embedding, image, and decision-only ids stay off this list. Sarvam's provisioned models (`deepseekv4-pro`, `kimi-k3.1-pro`) stay off it too, because a key without that entitlement is rejected.
 
 Resolve the outbound model only after the provider is chosen:
 
@@ -189,7 +210,7 @@ Exit: with `X-Tomato-Chaos: fail-provider=xai`, a completion still returns 200 f
 
 ### Phase 3 — Budgets and RPM (M3, 10)
 
-**When:** 23 December 2026, 15:00–21:00 IST.
+**When:** 26 December 2026, 08:00–11:00 IST.
 
 - Per key: requests per minute, sliding window in Redis. Default from the team, overridable by the eval hook's `rpm`.
 - Per team: a token balance and an INR balance. The eval hook's `budget_inr` is the remaining cap the tests will exhaust. It does not refill. A team created from the admin UI refills to its configured cap when a reserve finds `window_start` older than 24 h. Refill runs inside the reserve script. The balance key itself has no TTL.
@@ -211,7 +232,7 @@ Exit: a team created with a tiny `rpm` and a tiny `budget_inr` receives 429 with
 
 ### Phase 4 — Guardrails (M5, 12)
 
-**When:** 24 December 2026, 09:00–13:00 IST.
+**When:** 26 December 2026, 11:00–13:30 IST.
 
 Run on the way in, before cache lookup and before any provider. Persist and log only the redacted text. The gateway replacement is one-way. The refund agent keeps the reversible map, and that map is phase 8.
 
@@ -234,7 +255,7 @@ Exit: a prompt containing a phone, email, Aadhaar, and PAN shows only placeholde
 
 ### Phase 5 — Traces and dashboard (M7, 10)
 
-**When:** 24 December 2026, 13:00–17:00 IST.
+**When:** 26 December 2026, 13:30–16:00 IST.
 
 Stream `traces`, `MAXLEN ~ 100000`. Worker batches inserts.
 
@@ -261,7 +282,7 @@ Exit: one completion produces one trace without the client latency depending on 
 
 ### Phase 6 — Prompt registry and evals (M6, 12)
 
-**When:** 24 December 2026, 17:00–21:00 IST.
+**When:** 26 December 2026, 16:00–18:30 IST.
 
 Tables: `prompts`, `prompt_versions`, `eval_datasets`, `eval_cases`, `eval_runs`, `eval_results`.
 
@@ -281,7 +302,7 @@ Exit: v1 and v2 of one prompt run on xAI and Groq. Promoting v2 changes the next
 
 ### Phase 7 — Semantic cache (M4, 8)
 
-**When:** 25 December 2026, 09:00–11:30 IST.
+**When:** 26 December 2026, 18:30–20:00 IST.
 
 FastEmbed is loaded during gateway startup. The image contains the model weights, so the first lookup does not download anything.
 
@@ -314,7 +335,7 @@ Exit: the same redacted question twice for one team is a hit, and the second tra
 
 ### Phase 8 — Refund agent (M8, 8)
 
-**When:** 25 December 2026, 11:30–14:00 IST.
+**When:** 26 December 2026, 20:00–21:30 IST.
 
 Mock orders in Postgres: `id`, `customer_name`, `phone`, `email`, `amount_inr`, `status`, `refundable`.
 
@@ -334,13 +355,13 @@ The operator talks to the agent, so the agent sees the raw phone before the gate
 
 The map is never written to logs, Redis, Postgres, or the trace. The gateway remains the one-way backstop for any span the agent left raw.
 
-The agent loop is tool-calling against `POST /v1/chat/completions` on the gateway. It has its own team and key. It never holds `XAI_API_KEY` or `GROQ_API_KEY`.
+The agent loop is tool-calling against `POST /v1/chat/completions` on the gateway. It has its own team and key. It never holds `XAI_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`, or `OPENAI_API_KEY`.
 
 Exit: "refund order 1001" returns a decision grounded in the mock row, and the dashboard shows the agent's traces (model calls, tokens, ₹, provider). A phone search finds the seeded order. The outbound provider body and the trace contain `[PHONE_1]`, not the digits.
 
 ### Phase 9 — Judge script and deploy
 
-**When:** 25 December 2026, 14:00–17:00 IST. Mandatory scope ends here.
+**When:** 26 December 2026, 21:30–23:00 IST. Mandatory scope ends here.
 
 Automated tests in `tests/` hit `PUBLIC_ORIGIN` only:
 
@@ -365,7 +386,7 @@ Automated tests in `tests/` hit `PUBLIC_ORIGIN` only:
 
 ### Phase 10 — Load test, admin, shadow, MCP
 
-**When:** 25 December 2026, 17:00–20:00 IST. This is the only phase that may shrink. The day still ends at 20:00.
+**When:** 26 December 2026, 23:00–24:00 IST. This is the only phase that may shrink. The build still ends at midnight.
 
 In this order:
 
@@ -401,14 +422,14 @@ On tool and agent traffic, vendor quota breaks first. That traffic never touches
 
 | Phase | Finish | Work |
 | --- | --- | --- |
-| 0 | 22 Dec, 12:00 | Compose, Caddy on 443, migrations, health. |
-| 1 | 22 Dec, 21:00 | Chat completions, stream with usage, tools, two providers, bearer keys, `auto`. |
-| 2 | 23 Dec, 15:00 | Policies, per-provider model defaults, retry, fallback, breaker, chaos header. |
-| 3 | 23 Dec, 21:00 | RPM, INR and token balances, expiring holds, provider usage reconcile, 429s. |
-| 4 | 24 Dec, 13:00 | Priority PII scan, blocked topics, one schema repair. |
-| 5 | 24 Dec, 17:00 | Async traces and the p50 / p95 / error / spend page. |
-| 6 | 24 Dec, 21:00 | Prompt versions, eval v1 vs v2 on the eval team's budget, promote. |
-| 7 | 25 Dec, 11:30 | Semantic cache: Jaccard gate, no PII rows, stored usage on a hit. |
-| 8 | 25 Dec, 14:00 | Refund agent, request-scoped token map, gateway-only vendor calls. |
-| 9 | 25 Dec, 17:00 | Judge tests against one public origin. README run steps. |
-| 10 | 25 Dec, 20:00 | Tool-stream overhead, cache-lookup p95, admin UI, shadow, MCP spend tool. |
+| 0 | 25 Dec, 14:30 | Compose, Caddy on 443, migrations, health. |
+| 1 | 25 Dec, 19:30 | Chat completions, stream with usage, tools, four providers, bearer keys, `auto`. |
+| 2 | 25 Dec, 23:00 | Policies, per-provider model defaults, retry, fallback, breaker, chaos header. |
+| 3 | 26 Dec, 11:00 | RPM, INR and token balances, expiring holds, provider usage reconcile, 429s. |
+| 4 | 26 Dec, 13:30 | Priority PII scan, blocked topics, one schema repair. |
+| 5 | 26 Dec, 16:00 | Async traces and the p50 / p95 / error / spend page. |
+| 6 | 26 Dec, 18:30 | Prompt versions, eval v1 vs v2 on the eval team's budget, promote. |
+| 7 | 26 Dec, 20:00 | Semantic cache: Jaccard gate, no PII rows, stored usage on a hit. |
+| 8 | 26 Dec, 21:30 | Refund agent, request-scoped token map, gateway-only vendor calls. |
+| 9 | 26 Dec, 23:00 | Judge tests against one public origin. README run steps. |
+| 10 | 26 Dec, 24:00 | Tool-stream overhead, cache-lookup p95, admin UI, shadow, MCP spend tool. |
