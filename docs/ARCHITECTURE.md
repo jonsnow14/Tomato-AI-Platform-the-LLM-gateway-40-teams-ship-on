@@ -1,6 +1,6 @@
 # Tomato AI Platform — architecture
 
-This is the design the roadmap builds. Scheduling lives in [ROADMAP.md](ROADMAP.md). The build finishes on 25 December 2026.
+This is the design the roadmap builds. Scheduling lives in [roadmap.md](roadmap.md). The build finishes on 25 December 2026.
 
 Tomato's 40 product teams stop calling LLM vendors themselves. They call one OpenAI-compatible gateway with a team API key. The gateway routes, falls back, caches, redacts, enforces budgets, and emits a trace. A control plane holds teams, keys, policies, and prompts. A refund agent is the proof that a real tool-using app can live entirely behind the gateway.
 
