@@ -1,18 +1,13 @@
 """Provider catalog. Model ids were copied from vendor docs on 25 December 2026.
 
-Prices are per 1M tokens in the vendor's currency. Phase 1 routing does not
-use them. Speech, image, and embedding ids are left out.
+Prices are per 1M tokens in the vendor's currency. Routing converts them to
+rupees per 1K. Speech, image, and embedding ids are left out.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-
-# Phase 1 has no per-team price ranking yet. Unknown models, including "auto",
-# use this order and the first provider's default for the team policy.
-PHASE1_ORDER = ("xai", "groq", "sarvam", "openai")
-
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -137,14 +132,8 @@ def provider_names() -> list[str]:
 
 
 def resolve_target(requested: str, policy: str, providers: tuple[Provider, ...] | None = None) -> tuple[Provider, str]:
-    """Pin a known model to the provider that lists it. Anything else uses phase 1 order."""
-    providers = providers if providers is not None else load_providers()
-    by_id: dict[str, Provider] = {}
-    for provider in providers:
-        for model_id in provider.model_ids():
-            by_id.setdefault(model_id, provider)
-    if requested and requested != "auto" and requested in by_id:
-        return by_id[requested], requested
-    by_name = {provider.name: provider for provider in providers}
-    provider = by_name[PHASE1_ORDER[0]]
-    return provider, provider.default_model(policy)
+    """Cold-start primary. Live routing adds latency, rank, chaos, and the breaker."""
+    from shared.routing import cold_primary
+
+    chosen = providers if providers is not None else load_providers()
+    return cold_primary(requested, policy, chosen)
