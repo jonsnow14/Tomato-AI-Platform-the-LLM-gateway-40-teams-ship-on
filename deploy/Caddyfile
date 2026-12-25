@@ -1,0 +1,45 @@
+# Only public listener. /healthz and /v1 go to the gateway.
+# /api/eval, /admin, and /dashboard go to control.
+# HTTP_PORT and HTTPS_PORT default to 80 and 443.
+{
+	admin off
+	# Keep plain HTTP on port 80. Redirecting it would hide /healthz from http clients.
+	auto_https disable_redirects
+}
+
+(tomato) {
+	handle /healthz {
+		reverse_proxy {$GATEWAY_HOST:gateway}:{$GATEWAY_PORT:8080}
+	}
+
+	handle /v1/* {
+		# SSE must not sit in the proxy buffer.
+		reverse_proxy {$GATEWAY_HOST:gateway}:{$GATEWAY_PORT:8080} {
+			flush_interval -1
+		}
+	}
+
+	handle /api/eval/* {
+		reverse_proxy {$CONTROL_HOST:control}:{$CONTROL_PORT:8081}
+	}
+
+	@control_ui path /admin /admin/* /dashboard /dashboard/*
+	handle @control_ui {
+		reverse_proxy {$CONTROL_HOST:control}:{$CONTROL_PORT:8081}
+	}
+
+	handle {
+		respond "not found" 404
+	}
+}
+
+# Two catch-all sites with different TLS policies make Caddy refuse to start.
+# HTTP accepts any host. HTTPS uses an internal cert for localhost.
+http://:{$HTTP_PORT:80} {
+	import tomato
+}
+
+https://localhost:{$HTTPS_PORT:443} {
+	tls internal
+	import tomato
+}
