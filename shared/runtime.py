@@ -13,6 +13,14 @@ from shared.migrate import apply_migrations
 
 
 def configure_logging() -> None:
+    """Configure the root logger from LOG_LEVEL and set httpx and httpcore to WARNING so
+    provider URLs are not logged twice.
+
+    Used by: serve, idle_until_signal, eval_runner.main, and agent.main.
+    Changing this: changes every process log line. Lowering the httpx level prints outbound URLs on the
+    hot path. The gateway already logs team, provider, and model.
+    Test: `uv run python -m gateway`.
+    """
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -23,12 +31,31 @@ def configure_logging() -> None:
 
 
 def serve(app_path: str, port: int) -> None:
+    """Configure logging, apply migrations, then run one ASGI app on 0.0.0.0 at the given
+    port.
+
+    Used by: gateway.__main__.main for gateway.app:app on 8080, and control.__main__.main for
+    control.app:app on 8081.
+    Changing this: changes startup order or the bind address. Skipping migrations lets a process serve
+    traffic on an old schema. Binding a different host makes Compose unable to reach it.
+    Test: `uv run pytest tests/test_migrate.py tests/test_health.py`.
+    """
     configure_logging()
     apply_migrations()
     uvicorn.run(app_path, host="0.0.0.0", port=port, log_level="info")
 
 
 def idle_until_signal(logger_name: str, message: str) -> None:
+    """Configure logging, apply migrations, log one line, and block until SIGTERM or
+    SIGINT.
+
+    Used by: worker.__main__.main. The trace-stream consumer is not started here; that wait is
+    the phase 5 stand-in.
+    Changing this: changes how the worker stops. If the handler does not set the event, docker stop
+    waits until it is killed. Skipping migrations lets the worker start before the
+    schema exists.
+    Test: `uv run python -m worker`.
+    """
     configure_logging()
     apply_migrations()
     log = logging.getLogger(logger_name)
@@ -36,6 +63,12 @@ def idle_until_signal(logger_name: str, message: str) -> None:
     stop = threading.Event()
 
     def _stop(signum: int, _frame: object) -> None:
+        """Log the signal number and set the event that idle_until_signal is waiting on.
+
+        Used by: the SIGTERM and SIGINT handlers registered by idle_until_signal.
+        Changing this: leaves the worker running after a stop signal when the event is not set.
+        Test: `uv run python -m worker`.
+        """
         log.info("received signal %s", signum)
         stop.set()
 

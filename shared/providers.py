@@ -11,6 +11,15 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ModelSpec:
+    """One catalog model: id, input price per 1M, output price per 1M, and currency usd or
+    inr.
+
+    Used by: load_providers, which builds the four provider catalogs. Routing converts the
+    prices; this object does not.
+    Changing this: changes which model ids are known and how cheapest ranks them. An id not listed here
+    is not pinned to a provider. Prices are vendor list prices as of 25 December 2026.
+    Test: `uv run pytest tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider`.
+    """
     id: str
     input_per_1m: str
     output_per_1m: str
@@ -19,6 +28,15 @@ class ModelSpec:
 
 @dataclass(frozen=True)
 class Provider:
+    """One upstream: name, base URL, vendor key, catalog, per-policy default model ids, and
+    the timeout in seconds.
+
+    Used by: load_providers, the router in gateway.chat, and the order helpers in shared.routing.
+    An empty api_key means the provider is skipped as unconfigured.
+    Changing this: changes the object chat sends to the vendor. base_url and api_key come from the
+    environment at load time. timeout_s is PROVIDER_TIMEOUT_S, default 60.
+    Test: `uv run pytest tests/test_routing.py tests/test_gateway_contract.py`.
+    """
     name: str
     base_url: str
     api_key: str
@@ -27,9 +45,25 @@ class Provider:
     timeout_s: float
 
     def model_ids(self) -> tuple[str, ...]:
+        """Return the catalog model ids for this provider, in catalog order.
+
+        Used by: shared.routing.pin_primary and shared.routing.model_for.
+        Changing this: changes which requested id stays on this provider. A known id is sent only to the
+        provider that lists it.
+        Test: `uv run pytest tests/test_routing.py::test_a_known_model_is_pinned_and_retry_after_wins tests/test_gateway_contract.py::test_auto_uses_xai_default_and_a_known_model_stays_pinned`.
+        """
         return tuple(model.id for model in self.models)
 
     def default_model(self, policy: str) -> str:
+        """Return this provider's model id for a policy. An unknown policy name uses the
+        best_quality entry.
+
+        Used by: shared.routing.model_for, and gateway.chat._one_provider when a 400 says the
+        requested model is missing.
+        Changing this: changes the model sent when the client says auto, names an unknown id, or names a
+        model this provider does not list. Each provider's defaults live in load_providers.
+        Test: `uv run pytest tests/test_gateway_contract.py::test_auto_uses_xai_default_and_a_known_model_stays_pinned tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once`.
+        """
         table = dict(self.defaults)
         return table.get(policy) or table["best_quality"]
 
@@ -41,6 +75,14 @@ def _spec(
     models: tuple[ModelSpec, ...],
     defaults: tuple[tuple[str, str], ...],
 ) -> Provider:
+    """Build one Provider. <NAME>_BASE_URL overrides the default origin. <key_env> supplies
+    the vendor key. PROVIDER_TIMEOUT_S overrides 60.
+
+    Used by: load_providers, once per provider, on every call.
+    Changing this: changes the origin, the key, or the timeout for every provider. The base URL is
+    stripped of a trailing slash. An empty key is kept and later skipped.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
+    """
     override = os.environ.get(f"{name.upper()}_BASE_URL", "").strip()
     timeout = float(os.environ.get("PROVIDER_TIMEOUT_S", "60"))
     return Provider(
@@ -54,7 +96,16 @@ def _spec(
 
 
 def load_providers() -> tuple[Provider, ...]:
-    """Read the four providers from the environment on each call."""
+    """Read the xAI, Groq, Sarvam, and OpenAI catalogs from the environment. Prices are per
+    1M tokens in the vendor currency.
+
+    Used by: gateway.chat.chat_completions, provider_names, resolve_target, and the routing
+    tests. Chat calls it on each request, not at import.
+    Changing this: changes the model ids, prices, default models, and default origins. Speech, image,
+    and embedding ids are omitted on purpose. Llama ids with no public price are omitted
+    on purpose.
+    Test: `uv run pytest tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies tests/test_gateway_contract.py::test_hooks_create_a_key_and_list_providers`.
+    """
     return (
         _spec(
             "xai",
@@ -128,11 +179,26 @@ def load_providers() -> tuple[Provider, ...]:
 
 
 def provider_names() -> list[str]:
+    """Return the four provider names in catalog order: xai, groq, sarvam, openai.
+
+    Used by: control.hooks.list_providers for GET /api/eval/providers.
+    Changing this: changes the list the eval harness sees. The order is the order load_providers
+    returns, not the routing order.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_hooks_create_a_key_and_list_providers`.
+    """
     return [provider.name for provider in load_providers()]
 
 
 def resolve_target(requested: str, policy: str, providers: tuple[Provider, ...] | None = None) -> tuple[Provider, str]:
-    """Cold-start primary. Live routing adds latency, rank, chaos, and the breaker."""
+    """Pick a cold-start primary provider and model, with no latency samples and no quality
+    ranks.
+
+    Used by: nothing on the live request path. gateway.chat uses order_providers, pin_primary,
+    and the breaker instead. This wraps shared.routing.cold_primary.
+    Changing this: does not change a live completion unless a caller starts using it. It ignores chaos,
+    retries, and measured latency.
+    Test: `uv run pytest tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies`.
+    """
     from shared.routing import cold_primary
 
     chosen = providers if providers is not None else load_providers()

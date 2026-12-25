@@ -19,6 +19,15 @@ _LOCK_ID = 746001
 
 
 def migrations_dir() -> Path:
+    """Return the directory of *.sql files. MIGRATIONS_DIR overrides the repo migrations/
+    folder. An empty value does not override.
+
+    Used by: apply_migrations when the caller does not pass a directory. Tests pass tmp_path
+    instead and do not use this default.
+    Changing this: points startup at the wrong SQL files, or at none. Processes call apply_migrations
+    with the default before they listen.
+    Test: `uv run pytest tests/test_migrate.py`.
+    """
     override = os.environ.get("MIGRATIONS_DIR")
     if override:
         return Path(override)
@@ -26,7 +35,15 @@ def migrations_dir() -> Path:
 
 
 def split_sql(script: str) -> list[str]:
-    """Split a script on semicolons that are not inside strings or comments."""
+    """Split a SQL script on semicolons that are outside comments, quotes, and dollar
+    quotes. Placeholders such as $1 stay intact.
+
+    Used by: apply_migrations for every pending file, and tests/test_migrate.py for the splitter
+    cases.
+    Changing this: breaks migration apply. A split inside a string runs a partial statement, and
+    dropping a real semicolon glues two statements into one.
+    Test: `uv run pytest tests/test_migrate.py::test_split_sql_handles_comments_strings_and_dollar_quotes tests/test_migrate.py::test_split_sql_keeps_placeholder_dollars tests/test_migrate.py::test_empty_and_comment_scripts_have_no_statements`.
+    """
     statements: list[str] = []
     buf: list[str] = []
     i = 0
@@ -91,7 +108,16 @@ def apply_migrations(
     database_url: str | None = None,
     directory: Path | None = None,
 ) -> list[str]:
-    """Apply unrecorded SQL files. Returns the filenames applied this call."""
+    """Apply each unrecorded *.sql file in order, in one transaction, under advisory lock
+    746001. Return the filenames applied this call.
+
+    Used by: serve and idle_until_signal at startup, and the database fixtures in
+    tests/test_migrate.py, tests/test_gateway_contract.py, and tests/test_routing.py.
+    Changing this: changes the schema every process sees. A failed file rolls the whole transaction
+    back, including schema_migrations. CREATE INDEX CONCURRENTLY cannot live in these
+    files.
+    Test: `uv run pytest tests/test_migrate.py::test_empty_migration_applies_once tests/test_migrate.py::test_failed_migration_rolls_back`.
+    """
     database_url = database_url or os.environ["DATABASE_URL"]
     directory = directory or migrations_dir()
     if not directory.is_dir():

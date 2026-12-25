@@ -118,27 +118,75 @@ return 'released'
 
 
 def now_ms() -> int:
+    """Return the current Unix time in milliseconds. Tests replace this function to move
+    the open window.
+
+    Used by: begin_call, record_outcome, and release_probe. Tests patch shared.breaker.now_ms.
+    Changing this: changes when an open breaker becomes eligible for a probe. Patch the name in this
+    module, not time.time, because the call sites read now_ms from here.
+    Test: `uv run pytest tests/test_routing.py::test_a_failed_probe_doubles_the_open_window tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
+    """
     return int(time.time() * 1000)
 
 
 def _client() -> Redis:
+    """Open a Redis client from REDIS_URL with decoded responses and a 2 second connect
+    timeout.
+
+    Used by: every breaker function that talks to Redis. Each call opens and closes its own
+    client.
+    Changing this: breaks the shared breaker, the latency lists, and the quality read. decode_responses
+    must stay on, because the Lua results are compared to strings.
+    Test: `uv run pytest tests/test_routing.py`.
+    """
     return Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
 
 
 def breaker_key(provider: str) -> str:
+    """Return the Redis hash key breaker:<provider> holding state, open_until_ms, and
+    open_ms.
+
+    Used by: begin_call, record_outcome, release_probe, and tests/test_routing.py::_routing_keys.
+    Changing this: splits the breaker state from the events the Lua scripts update. Tests that delete
+    the old key would leave the new key in place.
+    Test: `uv run pytest tests/test_routing.py::test_a_failed_probe_doubles_the_open_window`.
+    """
     return f"breaker:{provider}"
 
 
 def _events_key(provider: str) -> str:
+    """Return the Redis sorted set breaker:<provider>:events. Members are fail:<ms>:<uuid>
+    or ok:<ms>:<uuid>.
+
+    Used by: record_outcome. The score is the time in milliseconds.
+    Changing this: makes the 30 second failure window look empty, so a provider that should open stays
+    closed.
+    Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
+    """
     return f"breaker:{provider}:events"
 
 
 def _probe_key(provider: str) -> str:
+    """Return the Redis key breaker:<provider>:probe. begin_call sets it with SET NX EX 70
+    so only one half-open call runs.
+
+    Used by: begin_call, record_outcome, and release_probe.
+    Changing this: lets two probes through, or strands a provider in half_open until the key expires.
+    Test: `uv run pytest tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
+    """
     return f"breaker:{provider}:probe"
 
 
 async def begin_call(provider: str) -> str:
-    """Return call, probe, or skip. Redis errors fail open so a blip does not 503 every team."""
+    """Decide whether a provider call may proceed. Return call, probe, or skip. A Redis
+    error returns call so one blip does not 503 every team.
+
+    Used by: gateway.chat.chat_completions before _one_provider. skip counts as a failure for the
+    final 503 choice. Chaos skips do not call this.
+    Changing this: changes who is skipped while the breaker is open. Returning skip for a healthy
+    provider drops that vendor. Returning call while open disables the breaker.
+    Test: `uv run pytest tests/test_routing.py::test_a_failed_probe_doubles_the_open_window tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
+    """
     client = _client()
     try:
         result = await client.eval(_BEGIN, 2, breaker_key(provider), _probe_key(provider), str(now_ms()), str(PROBE_TTL_S))
@@ -153,7 +201,16 @@ async def begin_call(provider: str) -> str:
 
 
 async def record_outcome(provider: str, kind: str) -> None:
-    """kind is ok or fail. Half-open success closes and clears the window."""
+    """Record ok or fail in the 30 second window. Five outcomes with at least half failures
+    open the breaker for open_ms. A failed probe doubles that, up to 5 minutes.
+
+    Used by: gateway.chat after a retryable attempt, a finished stream, and a successful
+    non-stream response. Chaos and ordinary 4xx must not call it. kind other than ok or
+    fail is ignored.
+    Changing this: opens or closes the breaker on the wrong calls. Counting a 400 or a chaos skip opens
+    a healthy provider. Forgetting a failure keeps a down provider in the rotation.
+    Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_a_failed_probe_doubles_the_open_window`.
+    """
     if kind not in {"ok", "fail"}:
         return
     member = f"{kind}:{now_ms()}:{uuid.uuid4().hex}"
@@ -184,7 +241,15 @@ async def record_outcome(provider: str, kind: str) -> None:
 
 
 async def release_probe(provider: str) -> None:
-    """Drop a half-open lock when the attempt was not a counted outcome."""
+    """If this provider is half_open, set it open with open_until equal to now and delete
+    the probe key. Do not double the open window.
+
+    Used by: gateway.chat._one_provider when the deadline is already gone, when the provider
+    returns a normal 4xx, or when a missing-model retry is exhausted.
+    Changing this: leaves the probe lock held for up to 70 seconds, so later calls skip, or doubles the
+    open window on a 4xx that is not a breaker failure.
+    Test: `uv run pytest tests/test_routing.py::test_other_4xx_is_final_and_does_not_count tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
+    """
     client = _client()
     try:
         await client.eval(
@@ -202,6 +267,15 @@ async def release_probe(provider: str) -> None:
 
 
 async def latency_p50(names: list[str]) -> dict[str, float]:
+    """Return the lower-median of the last 32 latency samples for each named provider. A
+    Redis error returns an empty map.
+
+    Used by: gateway.chat.chat_completions, which passes the result to order_providers for the
+    fastest policy.
+    Changing this: changes the fastest order. The lower median matches the routing tests. An empty map
+    means the cold Groq seed is used.
+    Test: `uv run pytest tests/test_routing.py::test_cheapest_and_measured_fastest_pick_that_providers_default tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies`.
+    """
     if not names:
         return {}
     client = _client()
@@ -231,6 +305,15 @@ async def latency_p50(names: list[str]) -> dict[str, float]:
 
 
 async def record_ttft(provider: str, ttft_ms: int) -> None:
+    """Push one time-to-first-token sample, in milliseconds, onto latency:<provider> and
+    keep the newest 32. Negative values are ignored.
+
+    Used by: gateway.chat after a successful non-stream response and after a clean stream. A
+    mid-stream failure does not record a sample.
+    Changing this: changes later fastest decisions. Recording failures as latency, or trimming fewer
+    than 32, moves the p50 the tests seed by hand.
+    Test: `uv run pytest tests/test_routing.py::test_cheapest_and_measured_fastest_pick_that_providers_default`.
+    """
     if ttft_ms < 0:
         return
     client = _client()
@@ -245,6 +328,15 @@ async def record_ttft(provider: str, ttft_ms: int) -> None:
 
 
 async def quality_ranks() -> dict[str, float]:
+    """Read Redis hash quality:rank as provider name to score. A Redis error or a bad value
+    is skipped. This process does not write the hash.
+
+    Used by: gateway.chat.chat_completions, which passes the map to order_providers for
+    best_quality.
+    Changing this: changes the best_quality order once an eval run has written scores. Higher scores go
+    first. An empty map keeps the xAI seed.
+    Test: `uv run pytest tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies`.
+    """
     client = _client()
     try:
         raw = await client.hgetall("quality:rank")

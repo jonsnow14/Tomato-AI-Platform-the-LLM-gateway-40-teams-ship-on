@@ -55,6 +55,16 @@ DEADLINE_PAD_S = 2.0
 
 
 def _outbound_body(body: dict[str, object], model: str, stream: bool) -> dict[str, object]:
+    """Build the JSON body sent to one provider. Force stream and
+    stream_options.include_usage on a stream. For gpt-6-luna with tools, set
+    reasoning_effort to none when the client did not.
+
+    Used by: _one_provider, once per attempt. The client body is not forwarded whole.
+    Changing this: drops a field the client sent, or stops forcing include_usage. The contract test
+    checks that a client include_usage of false is overwritten, and that only gpt-6-luna
+    gains reasoning_effort.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_gateway_contract.py::test_auto_uses_xai_default_and_a_known_model_stays_pinned`.
+    """
     payload: dict[str, object] = {"model": model, "messages": body["messages"]}
     for key in FORWARDED:
         if key in body:
@@ -74,6 +84,15 @@ def _outbound_body(body: dict[str, object], model: str, stream: bool) -> dict[st
 
 
 def _validate(body: object) -> JSONResponse | None:
+    """Reject a completion body that is not an object, lacks a model or messages, uses a
+    role outside system/user/assistant/tool, or has a bad stream or tools type. Return
+    None when the body is acceptable.
+
+    Used by: chat_completions after the JSON parse.
+    Changing this: lets a bad body reach a provider, or rejects a role the contract allows. The
+    developer role is rejected with invalid_message_role.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_bad_role_is_rejected tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider`.
+    """
     if not isinstance(body, dict):
         return error_response(400, "Request body must be a JSON object", "invalid_request_error", "invalid_body")
     model = body.get("model")
@@ -98,6 +117,15 @@ def _validate(body: object) -> JSONResponse | None:
 
 
 def chaos_target(header: str | None, names: set[str]) -> str | None:
+    """Read X-Tomato-Chaos and return the first fail-provider name that is in the known
+    set. Unknown names and other parts are ignored.
+
+    Used by: chat_completions. tests/test_routing.py imports it and checks the parse directly. A
+    match skips that provider before the breaker and before the network.
+    Changing this: makes the chaos header hit the breaker or the network. The header must not record a
+    failure and must not take the probe lock.
+    Test: `uv run pytest tests/test_routing.py::test_a_known_model_is_pinned_and_retry_after_wins tests/test_routing.py::test_chaos_falls_back_and_the_next_call_still_prefers_the_policy`.
+    """
     if not header:
         return None
     for part in header.split(","):
@@ -111,6 +139,15 @@ def chaos_target(header: str | None, names: set[str]) -> str | None:
 
 
 def _retry_after_s(header: str | None) -> float | None:
+    """Parse a Retry-After header as seconds or as an HTTP date. Return None when it is
+    missing or not a delay.
+
+    Used by: _send, which stores the value on the attempt. retry_wait_s then uses it when it is
+    shorter than the remaining deadline.
+    Changing this: ignores a provider pause or treats a date as zero. The wait helper still caps the
+    delay against the request deadline.
+    Test: `uv run pytest tests/test_routing.py::test_a_known_model_is_pinned_and_retry_after_wins`.
+    """
     if not header:
         return None
     text = header.strip()
@@ -128,6 +165,15 @@ def _retry_after_s(header: str | None) -> float | None:
 
 
 def _model_missing(data: object, raw: str) -> bool:
+    """Return true when a provider 400 says the model does not exist, by error code or by
+    phrases in the body.
+
+    Used by: _classify. A true result is the model outcome, which retries once on this provider's
+    policy default and does not count as a breaker failure.
+    Changing this: either retries ordinary 400s, or falls through to the next provider with the same
+    missing id. The missing-model swap must stay on the same vendor.
+    Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once`.
+    """
     blob = raw.lower()
     if isinstance(data, dict):
         err = data.get("error")
@@ -140,6 +186,14 @@ def _model_missing(data: object, raw: str) -> bool:
 
 
 def _classify(status: int, data: object, raw: str) -> str:
+    """Label a provider HTTP status as retry (429, 5xx, and anything else unexpected),
+    model (a 400 for a missing model), or client (other 4xx).
+
+    Used by: _send, after it has read an error body.
+    Changing this: changes whether the gateway retries, swaps the model, or returns the provider body
+    to the client. A client outcome does not fall back and does not open the breaker.
+    Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
+    """
     if status == 429 or status >= 500:
         return "retry"
     if status == 400 and _model_missing(data, raw):
@@ -150,17 +204,43 @@ def _classify(status: int, data: object, raw: str) -> str:
 
 
 def _client_response(status: int, data: object) -> JSONResponse:
+    """Return the provider JSON body at its status when the body is an object. Otherwise
+    return a provider_error envelope at that status.
+
+    Used by: _send for a client-class 4xx.
+    Changing this: hides the provider's error code or wraps a JSON object the client should see
+    unchanged. The other-4xx test expects the provider code invalid.
+    Test: `uv run pytest tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
+    """
     if isinstance(data, dict):
         return JSONResponse(status_code=status, content=data)
     return error_response(status, "Provider request failed", "server_error", "provider_error")
 
 
 def _sse_error() -> bytes:
+    """Build one SSE event whose data is the provider_error object. There is no data:
+    [DONE] after it.
+
+    Used by: the stream generator inside _stream_response, after a mid-stream failure. The
+    gateway does not call another provider once a token was sent.
+    Changing this: changes the event a dropped stream yields. The dropped-stream test looks for
+    provider_error in the body and for exactly one provider call.
+    Test: `uv run pytest tests/test_routing.py::test_a_dropped_stream_does_not_call_the_next_provider`.
+    """
     body = {"error": {"message": "Provider stream failed", "type": "server_error", "code": "provider_error"}}
     return f"data: {json.dumps(body)}\n\n".encode()
 
 
 async def _sleep(seconds: float) -> None:
+    """Sleep for the retry backoff. Tests replace gateway.chat._sleep with a no-op so they
+    do not wait 200 ms and 800 ms.
+
+    Used by: _one_provider, only between tries on the same provider, and only before the first
+    client token.
+    Changing this: makes the retry tests slow, or skips a backoff the deadline math counted on. Patch
+    this name, not asyncio.sleep.
+    Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once`.
+    """
     await asyncio.sleep(seconds)
 
 
@@ -172,6 +252,15 @@ async def _remember(
     outbound: str,
     usage: object,
 ) -> None:
+    """Store the provider usage object when the response has an id and the usage value is
+    an object. A Redis error is logged and ignored.
+
+    Used by: _one_provider after a non-stream success, and the stream generator in
+    _stream_response in its finally block.
+    Changing this: stops the contract check that the stored usage equals the provider usage chunk, or
+    writes invented counts when the provider sent none.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage`.
+    """
     if not request_id or not isinstance(usage, dict):
         return
     try:
@@ -182,6 +271,15 @@ async def _remember(
 
 @dataclass
 class _Attempt:
+    """One upstream try: a kind, an optional client response, the open HTTP client and
+    response for a stream, the start time, and Retry-After.
+
+    Used by: _send returns it. _one_provider and _stream_response read it. kind is json, stream,
+    client, retry, or model.
+    Changing this: drops a field the next step needs. A stream attempt must keep the httpx client open
+    until the generator finishes.
+    Test: `uv run pytest tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider`.
+    """
     kind: str
     response: JSONResponse | None = None
     client: httpx.AsyncClient | None = None
@@ -196,6 +294,17 @@ async def _send(
     stream: bool,
     timeout_s: float,
 ) -> _Attempt:
+    """POST {base}/chat/completions with the vendor key, always with stream=True on the
+    HTTP call so the body can be closed on every path. Map timeouts and connect errors
+    to retry.
+
+    Used by: _one_provider, once per attempt. trust_env is false, so the process proxy is not
+    used.
+    Changing this: changes how failures are classified and whether streams stay open. Closing the
+    client before a stream generator runs aborts the response. The vendor key must not
+    be the team key.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
+    """
     budget = max(0.05, timeout_s)
     timeout = httpx.Timeout(budget, connect=min(5.0, budget))
     headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
@@ -254,12 +363,30 @@ def _stream_response(
     requested: str,
     outbound: str,
 ) -> StreamingResponse:
+    """Wrap an open provider stream as a StreamingResponse. Forward lines, copy usage from
+    the chunks, and record the breaker outcome when the generator finishes.
+
+    Used by: _one_provider when _send returns kind stream.
+    Changing this: buffers SSE, falls back after the first token, or skips the usage copy. A client
+    disconnect is re-raised. A later provider is not called.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_stream_forwards_tool_call_deltas tests/test_routing.py::test_a_dropped_stream_does_not_call_the_next_provider`.
+    """
     assert attempt.client is not None
     assert attempt.upstream is not None
     response = attempt.upstream
     client = attempt.client
 
     async def generate() -> AsyncIterator[bytes]:
+        """Yield the provider SSE lines, remember usage, and in finally record ok or fail, the
+        time to the first data line, and close the upstream response.
+
+        Used by: the StreamingResponse returned by _stream_response. Starlette iterates it as the
+        client reads.
+        Changing this: changes what the client receives after a mid-stream drop and what the breaker
+        stores. A failure yields _sse_error and records fail. A clean finish records ok and
+        the latency sample.
+        Test: `uv run pytest tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage tests/test_routing.py::test_a_dropped_stream_does_not_call_the_next_provider`.
+        """
         request_id = ""
         usage: object = None
         failed = False
@@ -318,7 +445,17 @@ async def _one_provider(
     deadline: float,
     probing: bool,
 ) -> JSONResponse | StreamingResponse | None:
-    """Return a client response, or None when this provider is exhausted."""
+    """Try one provider until it returns a client response, exhausts two retries, swaps a
+    missing model once, or runs out of deadline. Return None to move to the next
+    provider.
+
+    Used by: chat_completions, once per provider that has a key and is not skipped by chaos or
+    the breaker.
+    Changing this: changes retry, fallback, and breaker accounting for one hop. A 4xx other than a
+    missing model returns immediately. A missing model does not count as a failure.
+    After the first streamed token the stream helper owns the outcome.
+    Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
+    """
     model = model_for(provider, requested, policy)
     swapped = False
     retries = 0
@@ -389,6 +526,17 @@ async def _one_provider(
 
 @router.post("/v1/chat/completions", response_model=None)
 async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
+    """Handle POST /v1/chat/completions: authenticate, validate, order providers, and walk
+    them until one responds. The route uses response_model=None because the result is
+    either JSON or a stream.
+
+    Used by: the gateway app, through the router included from gateway.app. Caddy sends /v1/* to
+    this process.
+    Changing this: changes the public completion contract. All providers unconfigured and none failed
+    is 503 provider_not_configured. Any skip, retry exhaustion, or open breaker makes
+    the final 503 providers_unavailable.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py`.
+    """
     team, auth_error = await authenticate(request.headers.get("authorization"))
     if auth_error == "missing_api_key":
         return error_response(401, "Missing API key", "invalid_request_error", "missing_api_key")
