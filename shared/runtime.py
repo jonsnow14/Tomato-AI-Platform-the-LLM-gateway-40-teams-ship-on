@@ -34,8 +34,8 @@ def serve(app_path: str, port: int) -> None:
     """Configure logging, apply migrations, then run one ASGI app on 0.0.0.0 at the given
     port.
 
-    Used by: gateway.__main__.main for gateway.app:app on 8080, and control.__main__.main for
-    control.app:app on 8081.
+    Used by: gateway.__main__.main for gateway.app:app on 8080, control.__main__.main for
+    control.app:app on 8081, and agent.__main__.main for agent.app:app on 8090.
     Changing this: changes startup order or the bind address. Skipping migrations lets a process serve
     traffic on an old schema. Binding a different host makes Compose unable to reach it.
     Test: `uv run pytest tests/test_migrate.py tests/test_health.py`.

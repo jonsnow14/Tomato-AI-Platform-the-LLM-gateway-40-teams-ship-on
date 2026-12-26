@@ -34,7 +34,7 @@ async def ping_postgres() -> None:
     """Check DATABASE_URL by running SELECT 1 on a worker thread, and raise if the variable
     is missing or the row is not 1.
 
-    Used by: control.app._probe, which health_app mounts on the control plane's GET /readyz.
+    Used by: control.app._probe and agent.app._probe, which health_app mounts on GET /readyz.
     Changing this: makes control /readyz lie about Postgres. The connect timeout is 2 seconds. The
     query runs off the event loop because psycopg's connect here is synchronous.
     Test: `uv run pytest tests/test_health.py::test_control_readyz_fails_without_postgres tests/test_health.py::test_control_readyz_ok`.

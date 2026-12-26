@@ -1,19 +1,16 @@
-import logging
-
-from shared.runtime import configure_logging
+from shared.runtime import serve
 
 
 def main() -> None:
-    """Log that the refund agent starts in phase 8, then exit 0. It does not issue refunds.
+    """Apply migrations and serve the refund agent on port 8090.
 
-    Used by: python -m agent. It is not a Compose service yet.
-    Changing this: makes the placeholder fail its exit check or start agent work that belongs to a
-    later phase.
-    Test: `uv run python -m agent`.
+    Used by: python -m agent. Compose does not start this process. The process calls the
+    gateway and does not read a vendor key. Mock orders are in Postgres.
+    Changing this: exits before it listens, or binds a port Caddy does not use. This
+    process is not one of the six Compose services.
+    Test: `uv run pytest tests/test_agent.py`.
     """
-    configure_logging()
-    logging.getLogger("refund-agent").info("refund-agent starts in phase 8")
-    raise SystemExit(0)
+    serve("agent.app:app", 8090)
 
 
 if __name__ == "__main__":
