@@ -111,7 +111,7 @@ def apply_migrations(
     """Apply each unrecorded *.sql file in order, in one transaction, under advisory lock
     746001. Return the filenames applied this call.
 
-    Used by: serve and idle_until_signal at startup, and the database fixtures in
+    Used by: serve, idle_until_signal, and worker.main at startup, and the database fixtures in
     tests/test_migrate.py, tests/test_gateway_contract.py, and tests/test_routing.py.
     Changing this: changes the schema every process sees. A failed file rolls the whole transaction
     back, including schema_migrations. CREATE INDEX CONCURRENTLY cannot live in these

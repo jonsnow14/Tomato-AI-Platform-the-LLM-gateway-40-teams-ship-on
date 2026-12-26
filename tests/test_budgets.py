@@ -505,7 +505,7 @@ def _run(callback: object) -> object:
     async def run() -> object:
         """Open Redis, await the callback, and close the client.
 
-        Used by: _run.
+        Used by: _run, which starts this coroutine on a new event loop.
         Changing this: skips the close, so the test process leaks connections.
         Test: `uv run pytest tests/test_budgets.py::test_a_dead_request_holds_budget_until_expiry`.
         """

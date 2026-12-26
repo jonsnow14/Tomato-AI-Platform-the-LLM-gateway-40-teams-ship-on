@@ -3,7 +3,8 @@
 A request walks the team policy. RPM and a budget hold run before any provider
 call. Chaos and an open breaker skip a provider before any network call.
 Retries stay on one provider until a token is sent, then the next provider is
-called with a model id it lists.
+called with a model id it lists. The trace is a best-effort Redis enqueue after
+the outcome, not a Postgres insert on the hot path.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from shared.budgets import BudgetUnavailable, Hold, apply_usage, release_hold, r
 from shared.errors import error_response
 from shared.providers import Provider, load_providers
 from shared.routing import model_for, order_providers, pin_primary, retry_wait_s
+from shared.traces import TraceDraft, emit_trace, inr_for, new_trace, take_messages
 from shared.usage import store_usage
 
 log = logging.getLogger("gateway.chat")
@@ -401,23 +403,82 @@ async def _settle(
     provider_request_id: str,
     usage: object,
     output_text: str,
-) -> None:
+) -> tuple[str, dict[str, object]] | None:
     """Debit the hold from provider usage, or from a local estimate, and store that usage.
 
     Used by: _one_provider after a non-stream completion, and the stream generator in its finally
-    block. A 503 leaves the hold for expiry and does not call this.
+    block. A 503 leaves the hold for expiry and does not call this. The return value fills the trace.
     Changing this: charges an estimate when the provider sent usage, or leaves a finished call holding
     budget until the deadline plus 30 seconds.
     Test: `uv run pytest tests/test_budgets.py::test_stream_stores_provider_usage tests/test_budgets.py::test_a_dead_request_holds_budget_until_expiry`.
     """
     if hold is None or hold.settled:
-        return
+        return None
     charged = await apply_usage(hold, provider, outbound, usage, output_text)
     if charged is None:
-        return
+        return None
     source, payload = charged
     request_id = provider_request_id or (hold.request_id if source == "estimated" else "")
     await _remember(request_id, team, provider, requested, outbound, payload, source)
+    return source, payload
+
+
+def _as_int(value: object) -> int:
+    """Return a non-negative int, or 0 when the value is not a number.
+
+    Used by: _note_charge for prompt and completion tokens on a trace.
+    Changing this: stores a negative token count or drops a provider integer.
+    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    """
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return max(0, number)
+
+
+def _error_code(response: JSONResponse) -> str:
+    """Read error.code from a JSON response, or return "error" when the body has none.
+
+    Used by: chat_completions for a validation failure, and _one_provider for a client 4xx.
+    Changing this: labels a trace with the wrong error type. The client body is unchanged.
+    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    """
+    try:
+        data = json.loads(response.body)
+    except (TypeError, json.JSONDecodeError):
+        return "error"
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict) and err.get("code"):
+        return str(err["code"])
+    return "error"
+
+
+def _note_charge(
+    draft: TraceDraft,
+    provider: Provider,
+    outbound: str,
+    charged: tuple[str, dict[str, object]] | None,
+    ttft_ms: int | None,
+) -> None:
+    """Copy the answering provider, model, tokens, and rupee cost onto the trace draft.
+
+    Used by: _one_provider after a JSON completion, and the stream generator after _settle.
+    Changing this: shows another model's price or drops the provider usage totals. Provider
+    counts still win inside _settle.
+    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    """
+    draft.provider = provider.name
+    draft.outbound_model = outbound
+    if ttft_ms is not None:
+        draft.ttft_ms = ttft_ms
+    if charged is None:
+        return
+    source, payload = charged
+    draft.usage_source = source if source in {"provider", "estimated"} else "none"
+    draft.prompt_tokens = _as_int(payload.get("prompt_tokens"))
+    draft.completion_tokens = _as_int(payload.get("completion_tokens"))
+    draft.inr = inr_for(provider, outbound, draft.prompt_tokens, draft.completion_tokens)
 
 
 async def _release(hold: Hold | None) -> None:
@@ -444,11 +505,13 @@ def _stream_response(
     requested: str,
     outbound: str,
     hold: Hold | None,
+    draft: TraceDraft,
 ) -> StreamingResponse:
     """Wrap an open provider stream as a StreamingResponse. Forward lines, copy usage from
     the chunks, and record the breaker outcome when the generator finishes.
 
-    Used by: _one_provider when _send returns kind stream.
+    Used by: _one_provider when _send returns kind stream. The generator enqueues the trace
+    after the last chunk.
     Changing this: buffers SSE, falls back after the first token, or skips the usage copy. A client
     disconnect is re-raised. A later provider is not called.
     Test: `uv run pytest tests/test_gateway_contract.py::test_stream_forwards_tool_call_deltas tests/test_routing.py::test_a_dropped_stream_does_not_call_the_next_provider`.
@@ -460,13 +523,13 @@ def _stream_response(
 
     async def generate() -> AsyncIterator[bytes]:
         """Yield the provider SSE lines, remember usage, and in finally record ok or fail, the
-        time to the first data line, and close the upstream response.
+        time to the first data line, enqueue the trace, and close the upstream response.
 
         Used by: the StreamingResponse returned by _stream_response. Starlette iterates it as the
         client reads.
         Changing this: changes what the client receives after a mid-stream drop and what the breaker
         stores. A failure yields _sse_error and records fail. A clean finish records ok and
-        the latency sample.
+        the latency sample. Skipping the enqueue drops the trace for a finished stream.
         Test: `uv run pytest tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage tests/test_routing.py::test_a_dropped_stream_does_not_call_the_next_provider`.
         """
         request_id = ""
@@ -499,6 +562,7 @@ def _stream_response(
             log.warning("provider stream failed provider=%s (%s)", provider.name, exc.__class__.__name__)
             yield _sse_error()
         finally:
+            ttft_ms = int((first_at - attempt.started) * 1000) if first_at is not None else None
             try:
                 if failed:
                     await record_outcome(provider.name, "fail")
@@ -508,7 +572,15 @@ def _stream_response(
                     await record_ttft(provider.name, int((mark - attempt.started) * 1000))
             except Exception as exc:
                 log.warning("stream outcome failed (%s)", exc.__class__.__name__)
-            await _settle(hold, team, provider, requested, outbound, request_id, usage, output_text)
+            charged = await _settle(hold, team, provider, requested, outbound, request_id, usage, output_text)
+            _note_charge(draft, provider, outbound, charged, ttft_ms)
+            if failed:
+                draft.status = "error"
+                draft.error_type = "provider_error"
+            else:
+                draft.status = "success"
+                draft.error_type = None
+            await emit_trace(draft)
             await response.aclose()
             await client.aclose()
 
@@ -530,16 +602,17 @@ async def _one_provider(
     probing: bool,
     output_cap: int,
     hold: Hold | None,
+    draft: TraceDraft,
 ) -> JSONResponse | StreamingResponse | None:
     """Try one provider until it returns a client response, exhausts two retries, swaps a
     missing model once, or runs out of deadline. Return None to move to the next
-    provider.
+    provider. Fill the trace draft with the provider, model, and usage on a response.
 
     Used by: chat_completions, once per provider that has a key and is not skipped by chaos or
     the breaker.
     Changing this: changes retry, fallback, and breaker accounting for one hop. A 4xx other than a
     missing model returns immediately. A missing model does not count as a failure.
-    After the first streamed token the stream helper owns the outcome.
+    After the first streamed token the stream helper owns the outcome and the trace enqueue.
     Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
     """
     model = model_for(provider, requested, policy)
@@ -572,14 +645,21 @@ async def _one_provider(
             text = _assistant_text(parsed) if isinstance(parsed, dict) else ""
             usage = parsed.get("usage") if isinstance(parsed, dict) else None
             provider_id = str(parsed.get("id") or "") if isinstance(parsed, dict) else ""
-            await _settle(hold, team, provider, requested, model, provider_id, usage, text)
+            charged = await _settle(hold, team, provider, requested, model, provider_id, usage, text)
+            _note_charge(draft, provider, model, charged, int((time.monotonic() - attempt.started) * 1000))
+            draft.status = "success"
+            draft.error_type = None
             return attempt.response
         if attempt.kind == "stream":
-            return _stream_response(attempt, team, provider, requested, model, hold)
+            return _stream_response(attempt, team, provider, requested, model, hold, draft)
         if attempt.kind == "client" and attempt.response is not None:
             if probing:
                 await release_probe(provider.name)
             await _release(hold)
+            draft.provider = provider.name
+            draft.outbound_model = model
+            draft.status = "error"
+            draft.error_type = _error_code(attempt.response)
             return attempt.response
         if attempt.kind == "model":
             # A missing model is not a breaker failure. Retry once on this provider's default.
@@ -611,14 +691,15 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     """Handle POST /v1/chat/completions: authenticate, validate, order providers, and walk
     them until one responds. The route uses response_model=None because the result is
     either JSON or a stream. RPM and budget are checked before any provider call.
+    A trace is enqueued after the outcome, with a 5 ms Redis budget.
 
     Used by: the gateway app, through the router included from gateway.app. Caddy sends /v1/* to
     this process.
     Changing this: changes the public completion contract. A tiny rpm returns 429 rate_limit_exceeded.
     A tiny budget returns 429 budget_exceeded. All providers unconfigured and none failed
     is 503 provider_not_configured. Any skip, retry exhaustion, or open breaker makes
-    the final 503 providers_unavailable.
-    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py`.
+    the final 503 providers_unavailable. The trace insert stays off this path.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py`.
     """
     team, auth_error = await authenticate(request.headers.get("authorization"))
     if auth_error == "missing_api_key":
@@ -626,19 +707,29 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     if auth_error is not None or team is None:
         return error_response(401, "Invalid API key", "invalid_request_error", "invalid_api_key")
 
+    started = time.monotonic()
+    draft = new_trace(team.team_id, team.key_id, team.policy, started)
     try:
         body = await request.json()
     except Exception:
+        draft.error_type = "invalid_json"
+        await emit_trace(draft)
         return error_response(400, "Request body must be JSON", "invalid_request_error", "invalid_json")
+    take_messages(draft, body)
     invalid = _validate(body)
     if invalid is not None:
+        draft.requested_model = str(body.get("model") or "") if isinstance(body, dict) else ""
+        draft.error_type = _error_code(invalid)
+        await emit_trace(draft)
         return invalid
 
     requested = str(body["model"])
+    draft.requested_model = requested
     stream = bool(body.get("stream"))
     providers = load_providers()
     names = [provider.name for provider in providers]
     chaos = chaos_target(request.headers.get("x-tomato-chaos"), set(names))
+    draft.breaker_bypassed = chaos is not None
     latency = await latency_p50(names)
     quality = await quality_ranks()
     order = pin_primary(order_providers(providers, team.policy, latency, quality), requested)
@@ -652,9 +743,13 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         try:
             decision = await reserve(team, body, candidates, requested, deadline_s)
         except BudgetUnavailable:
+            draft.error_type = "budget_unavailable"
+            await emit_trace(draft)
             return error_response(503, "Budget check failed", "server_error", "budget_unavailable")
         if decision.kind == "rpm":
             log.info("rpm rejected team=%s key=%s", team.team_id, team.key_id)
+            draft.error_type = "rate_limit_exceeded"
+            await emit_trace(draft)
             return error_response(
                 429,
                 "Rate limit exceeded",
@@ -664,15 +759,19 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             )
         if decision.kind != "ok" or decision.hold is None:
             log.info("budget rejected team=%s", team.team_id)
+            draft.error_type = "budget_exceeded"
+            await emit_trace(draft)
             return error_response(429, "Team budget exceeded", "budget_exceeded", "budget_exceeded")
         hold = decision.hold
         cap = hold.output_cap
     saw_unconfigured = False
     saw_failure = False
+    skipped: list[str] = []
 
     for provider in order:
         if provider.name == chaos:
             log.info("chaos skip provider=%s team=%s", provider.name, team.team_id)
+            skipped.append(provider.name)
             continue
         if not provider.api_key:
             saw_unconfigured = True
@@ -681,6 +780,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         if gate == "skip":
             log.info("breaker skip provider=%s team=%s", provider.name, team.team_id)
             saw_failure = True
+            skipped.append(provider.name)
             continue
         outcome = await _one_provider(
             body,
@@ -693,11 +793,26 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             probing=gate == "probe",
             output_cap=cap,
             hold=hold,
+            draft=draft,
         )
         if outcome is not None:
+            if skipped:
+                draft.fallback_from = skipped[0]
+            if not isinstance(outcome, StreamingResponse):
+                await emit_trace(draft)
             return outcome
         saw_failure = True
+        skipped.append(provider.name)
 
+    if skipped:
+        if not draft.provider:
+            draft.provider = skipped[-1]
+        if len(skipped) > 1:
+            draft.fallback_from = skipped[0]
     if saw_unconfigured and not saw_failure:
+        draft.error_type = "provider_not_configured"
+        await emit_trace(draft)
         return error_response(503, "No provider is configured", "server_error", "provider_not_configured")
+    draft.error_type = "providers_unavailable"
+    await emit_trace(draft)
     return error_response(503, "All providers failed", "server_error", "providers_unavailable")

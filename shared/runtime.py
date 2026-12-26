@@ -16,7 +16,7 @@ def configure_logging() -> None:
     """Configure the root logger from LOG_LEVEL and set httpx and httpcore to WARNING so
     provider URLs are not logged twice.
 
-    Used by: serve, idle_until_signal, eval_runner.main, and agent.main.
+    Used by: serve, idle_until_signal, worker.main, eval_runner.main, and agent.main.
     Changing this: changes every process log line. Lowering the httpx level prints outbound URLs on the
     hot path. The gateway already logs team, provider, and model.
     Test: `uv run python -m gateway`.
@@ -49,12 +49,11 @@ def idle_until_signal(logger_name: str, message: str) -> None:
     """Configure logging, apply migrations, log one line, and block until SIGTERM or
     SIGINT.
 
-    Used by: worker.__main__.main. The trace-stream consumer is not started here; that wait is
-    the phase 5 stand-in.
-    Changing this: changes how the worker stops. If the handler does not set the event, docker stop
-    waits until it is killed. Skipping migrations lets the worker start before the
-    schema exists.
-    Test: `uv run python -m worker`.
+    Used by: nothing in the running processes. The trace worker consumes the stream instead of
+    waiting here. The helper remains for a process that should apply migrations and wait.
+    Changing this: changes how a waiting process stops. If the handler does not set the event,
+    the process waits until it is killed. Skipping migrations lets it start before the schema exists.
+    Test: `uv run pytest tests/test_traces.py`.
     """
     configure_logging()
     apply_migrations()
@@ -66,8 +65,9 @@ def idle_until_signal(logger_name: str, message: str) -> None:
         """Log the signal number and set the event that idle_until_signal is waiting on.
 
         Used by: the SIGTERM and SIGINT handlers registered by idle_until_signal.
-        Changing this: leaves the worker running after a stop signal when the event is not set.
-        Test: `uv run python -m worker`.
+        Changing this: leaves a process that still calls idle_until_signal running after a stop
+        signal when the event is not set. The trace worker does not use this handler.
+        Test: `uv run pytest tests/test_traces.py`.
         """
         log.info("received signal %s", signum)
         stop.set()

@@ -1,7 +1,7 @@
 """Remember provider usage from a completion.
 
-Phase 5's trace worker replaces this. The key lives for a day so a check can
-read the same prompt and completion counts the provider sent.
+The key lives for a day so a check can read the same prompt and completion
+counts the provider sent. The trace worker stores those counts in Postgres.
 """
 
 from __future__ import annotations
