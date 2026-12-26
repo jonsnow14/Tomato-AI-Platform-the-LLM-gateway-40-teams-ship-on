@@ -15,6 +15,7 @@ from psycopg.types.json import Json
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
+from shared.cache import insert_cache_row
 from shared.traces import GROUP, consumer_name, stream_name
 
 log = logging.getLogger("trace-worker")
@@ -218,8 +219,8 @@ def insert_events(batch: list[tuple[str, dict[str, str]]]) -> list[str]:
     Used by: consume_available, in a worker thread. A database outage raises and acknowledges
     nothing. A bad row is acknowledged so it does not block the stream.
     Changing this: acknowledges before the commit, so a crash loses the row, or retries a
-    poison event forever.
-    Test: `uv run pytest tests/test_traces.py::test_a_failed_insert_is_redelivered`.
+    poison event forever. A cache insert error stays in its own savepoint so the trace still commits.
+    Test: `uv run pytest tests/test_traces.py::test_a_failed_insert_is_redelivered tests/test_cache.py::test_same_team_hits_and_the_dashboard_shows_the_rate`.
     """
     ack: list[str] = []
     rows: list[tuple[str, dict[str, object]]] = []
@@ -242,6 +243,14 @@ def insert_events(batch: list[tuple[str, dict[str, str]]]) -> list[str]:
                     with conn.transaction():
                         if not _insert_one(conn, event):
                             log.warning("trace row skipped (bad id)")
+                        else:
+                            try:
+                                with conn.transaction():
+                                    insert_cache_row(conn, event)
+                            except psycopg.OperationalError:
+                                raise
+                            except psycopg.Error as exc:
+                                log.warning("cache row skipped (%s)", exc.__class__.__name__)
                 except psycopg.OperationalError:
                     raise
                 except psycopg.Error as exc:

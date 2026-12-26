@@ -437,16 +437,29 @@ async def reserve(
     providers: list[Provider],
     requested: str,
     deadline_s: float,
+    fixed: tuple[int, int, int] | None = None,
+    fixed_input: int | None = None,
 ) -> ReserveDecision:
     """Drop expired holds, check RPM, and reserve a hold when the estimate fits.
 
-    Used by: gateway.chat.chat_completions before any provider call. The script is one Redis
-    round trip so two concurrent calls cannot both spend the same balance.
+    Used by: gateway.chat.chat_completions before any provider call, and again for a cache hit
+    with the stored milli-rupees and token counts. The script is one Redis round trip so two
+    concurrent calls cannot both spend the same balance.
     Changing this: lets a request through without a hold, or returns the wrong 429. RPM rejection
-    does not reserve. Budget rejection leaves the RPM hit in the window.
-    Test: `uv run pytest tests/test_budgets.py::test_tiny_rpm_and_budget_return_429 tests/test_budgets.py::test_a_dead_request_holds_budget_until_expiry`.
+    does not reserve. Budget rejection leaves the RPM hit in the window. A cache hit passes fixed
+    so a small remaining balance is not rejected by the 512-token estimate. RPM still applies.
+    Test: `uv run pytest tests/test_budgets.py::test_tiny_rpm_and_budget_return_429 tests/test_budgets.py::test_a_dead_request_holds_budget_until_expiry tests/test_cache.py::test_a_hit_reserves_the_stored_cost`.
     """
-    milli, tokens, cap = reserve_cost(body, providers, requested, team.policy)
+    if fixed is None:
+        milli, tokens, cap = reserve_cost(body, providers, requested, team.policy)
+        input_tokens = count_input_tokens(body)
+    else:
+        milli, tokens, cap = fixed
+        input_tokens = count_input_tokens(body) if fixed_input is None else fixed_input
+    milli = max(0, int(milli))
+    tokens = max(0, int(tokens))
+    cap = max(0, int(cap))
+    input_tokens = max(0, int(input_tokens))
     request_id = uuid.uuid4().hex
     expiry = now_ms() + int(deadline_s * 1000) + HOLD_GRACE_MS
     client = _client()
@@ -494,13 +507,57 @@ async def reserve(
         hold=Hold(
             team_id=team.team_id,
             request_id=request_id,
-            input_tokens=count_input_tokens(body),
+            input_tokens=input_tokens,
             output_cap=cap,
             reserve_milli=milli,
             reserve_tokens=tokens,
             expiry_ms=expiry,
         ),
     )
+
+
+def stored_milli(inr: str) -> int:
+    """Return the ceil of a stored rupee cost in milli-rupees.
+
+    Used by: gateway.chat when a cache hit reserves and reconciles the stored provider cost.
+    Changing this: reserves a different amount than the row, so a hit that fit the stored cost
+    is rejected, or a hit debits more than the provider charged.
+    A blank or negative figure is 0.
+    Test: `uv run pytest tests/test_cache.py::test_a_hit_reserves_the_stored_cost`.
+    """
+    try:
+        value = Decimal(inr)
+    except Exception:
+        return 0
+    if value <= 0:
+        return 0
+    return int((value * Decimal(1000)).to_integral_value(rounding=ROUND_CEILING))
+
+
+async def apply_stored(
+    hold: Hold | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+    inr: str,
+) -> None:
+    """Reconcile a cache hit to the stored token counts and rupee cost.
+
+    Used by: gateway.chat after a cache hit is reserved. The provider price table is not used.
+    Changing this: debits the 512-token estimate, or leaves the hold until expiry after a replay.
+    A missing hold, or a hold already settled, returns without a second debit.
+    Test: `uv run pytest tests/test_cache.py::test_a_hit_reserves_the_stored_cost tests/test_cache.py::test_same_team_hits_and_the_dashboard_shows_the_rate`.
+    """
+    if hold is None or hold.settled:
+        return
+    try:
+        await reconcile(
+            hold,
+            stored_milli(inr),
+            max(0, prompt_tokens) + max(0, completion_tokens),
+        )
+    except BudgetUnavailable:
+        log.warning("budget reconcile skipped team=%s", hold.team_id)
+    hold.settled = True
 
 
 async def reconcile(hold: Hold, debit_milli: int, debit_tokens: int) -> None:

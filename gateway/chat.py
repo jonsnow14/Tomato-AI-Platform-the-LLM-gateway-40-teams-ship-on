@@ -1,7 +1,8 @@
 """OpenAI-compatible chat completions. The gateway does not run tools.
 
 A request walks the team policy. RPM and a budget hold run before any provider
-call. Chaos and an open breaker skip a provider before any network call.
+call. An eligible cache hit reserves the stored cost and skips the provider.
+Chaos and an open breaker skip a provider before any network call.
 Retries stay on one provider until a token is sent, then the next provider is
 called with a model id it lists. The trace is a best-effort Redis enqueue after
 the outcome, not a Postgres insert on the hot path.
@@ -23,7 +24,24 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from shared.auth import TeamKey, authenticate
 from shared.breaker import begin_call, latency_p50, quality_ranks, record_outcome, record_ttft, release_probe
-from shared.budgets import BudgetUnavailable, Hold, apply_usage, release_hold, request_deadline_s, reserve
+from shared.budgets import (
+    BudgetUnavailable,
+    Hold,
+    apply_stored,
+    apply_usage,
+    release_hold,
+    request_deadline_s,
+    reserve,
+    stored_milli,
+)
+from shared.cache import (
+    CacheHit,
+    completion_body,
+    remember_store,
+    resolve_cache,
+    saw_tool_call,
+    sse_chunks,
+)
 from shared.errors import error_response
 from shared.prompts import apply_prompt
 from shared.providers import Provider, load_providers
@@ -536,6 +554,7 @@ def _stream_response(
         request_id = ""
         usage: object = None
         output_text = ""
+        toolish = False
         failed = False
         first_at: float | None = None
         try:
@@ -555,6 +574,8 @@ def _stream_response(
                             if isinstance(chunk.get("usage"), dict):
                                 usage = chunk["usage"]
                             output_text += _assistant_text(chunk)
+                            if saw_tool_call(chunk):
+                                toolish = True
                 yield (line + "\n").encode()
         except (GeneratorExit, asyncio.CancelledError):
             raise
@@ -581,6 +602,7 @@ def _stream_response(
             else:
                 draft.status = "success"
                 draft.error_type = None
+            remember_store(draft, output_text, toolish)
             await emit_trace(draft)
             await response.aclose()
             await client.aclose()
@@ -644,12 +666,14 @@ async def _one_provider(
             except json.JSONDecodeError:
                 parsed = None
             text = _assistant_text(parsed) if isinstance(parsed, dict) else ""
+            toolish = saw_tool_call(parsed) if isinstance(parsed, dict) else False
             usage = parsed.get("usage") if isinstance(parsed, dict) else None
             provider_id = str(parsed.get("id") or "") if isinstance(parsed, dict) else ""
             charged = await _settle(hold, team, provider, requested, model, provider_id, usage, text)
             _note_charge(draft, provider, model, charged, int((time.monotonic() - attempt.started) * 1000))
             draft.status = "success"
             draft.error_type = None
+            remember_store(draft, text, toolish)
             return attempt.response
         if attempt.kind == "stream":
             return _stream_response(attempt, team, provider, requested, model, hold, draft)
@@ -687,13 +711,112 @@ async def _one_provider(
         await _sleep(wait)
 
 
+async def _replay_hit(
+    hit: CacheHit,
+    team: TeamKey,
+    body: dict[str, object],
+    requested: str,
+    stream: bool,
+    draft: TraceDraft,
+    deadline_s: float,
+) -> JSONResponse | StreamingResponse:
+    """Reserve the stored cost, replay the completion, and mark the trace as a cache hit.
+
+    Used by: chat_completions when the cache lookup returns a hit. The provider is not called.
+    Changing this: calls a vendor for a repeated question, charges the 512-token estimate, or
+    omits cache_hit on the trace. RPM still applies. A 429 does not replay. The stored inr is
+    what the hold reconciles to.
+    Test: `uv run pytest tests/test_cache.py::test_same_team_hits_and_the_dashboard_shows_the_rate tests/test_cache.py::test_a_stream_hit_replays_sse tests/test_cache.py::test_a_hit_reserves_the_stored_cost`.
+    """
+    milli = stored_milli(hit.inr)
+    tokens = max(0, hit.prompt_tokens) + max(0, hit.completion_tokens)
+    try:
+        decision = await reserve(
+            team,
+            body,
+            [],
+            requested,
+            deadline_s,
+            fixed=(milli, tokens, max(0, hit.completion_tokens)),
+            fixed_input=max(0, hit.prompt_tokens),
+        )
+    except BudgetUnavailable:
+        draft.error_type = "budget_unavailable"
+        await emit_trace(draft)
+        return error_response(503, "Budget check failed", "server_error", "budget_unavailable")
+    if decision.kind == "rpm":
+        log.info("rpm rejected team=%s key=%s", team.team_id, team.key_id)
+        draft.error_type = "rate_limit_exceeded"
+        await emit_trace(draft)
+        return error_response(
+            429,
+            "Rate limit exceeded",
+            "rate_limit_exceeded",
+            "rate_limit_exceeded",
+            headers={"Retry-After": str(decision.retry_after)},
+        )
+    if decision.kind != "ok" or decision.hold is None:
+        log.info("budget rejected team=%s", team.team_id)
+        draft.error_type = "budget_exceeded"
+        await emit_trace(draft)
+        return error_response(429, "Team budget exceeded", "budget_exceeded", "budget_exceeded")
+    await apply_stored(decision.hold, hit.prompt_tokens, hit.completion_tokens, hit.inr)
+    draft.cache_hit = True
+    draft.status = "success"
+    draft.error_type = None
+    draft.prompt_tokens = max(0, hit.prompt_tokens)
+    draft.completion_tokens = max(0, hit.completion_tokens)
+    draft.inr = hit.inr
+    draft.usage_source = "provider"
+    draft.outbound_model = "" if requested == "auto" else requested
+    log.info("cache hit team=%s", team.team_id)
+    if stream:
+
+        async def generate() -> AsyncIterator[bytes]:
+            """Yield the stored SSE chunks, then enqueue the cache-hit trace.
+
+            Used by: the StreamingResponse returned by _replay_hit.
+            Changing this: drops [DONE] or skips the trace for a replayed stream.
+            The provider is not contacted.
+            Test: `uv run pytest tests/test_cache.py::test_a_stream_hit_replays_sse`.
+            """
+            try:
+                for chunk in sse_chunks(
+                    draft.request_id,
+                    requested,
+                    hit.answer,
+                    draft.prompt_tokens,
+                    draft.completion_tokens,
+                ):
+                    yield chunk
+            finally:
+                await emit_trace(draft)
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    await emit_trace(draft)
+    return JSONResponse(
+        completion_body(
+            draft.request_id,
+            requested,
+            hit.answer,
+            draft.prompt_tokens,
+            draft.completion_tokens,
+        )
+    )
+
+
 @router.post("/v1/chat/completions", response_model=None)
 async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
     """Handle POST /v1/chat/completions: authenticate, validate, order providers, and walk
     them until one responds. The route uses response_model=None because the result is
     either JSON or a stream. RPM and budget are checked before any provider call.
     A trace is enqueued after the outcome, with a 5 ms Redis budget. A named prompt is
-    rendered into the system message before the budget reserve.
+    rendered into the system message before the budget reserve. An eligible cache lookup
+    runs before the provider. A hit replays the stored completion and does not call a vendor.
 
     Used by: the gateway app, through the router included from gateway.app. Caddy sends /v1/* to
     this process.
@@ -702,7 +825,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     and does not call a provider. All providers unconfigured and none failed is 503
     provider_not_configured. Any skip, retry exhaustion, or open breaker makes the final
     503 providers_unavailable. The trace insert stays off this path.
-    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py`.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py tests/test_cache.py`.
     """
     team, auth_error = await authenticate(request.headers.get("authorization"))
     if auth_error == "missing_api_key":
@@ -745,6 +868,10 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     deadline_s = request_deadline_s(timeout_s, MAX_RETRIES, DEADLINE_PAD_S)
     deadline = time.monotonic() + deadline_s
     candidates = [provider for provider in order if provider.api_key and provider.name != chaos]
+    plan, hit = await asyncio.to_thread(resolve_cache, body, team, requested)
+    if hit is not None:
+        return await _replay_hit(hit, team, body, requested, stream, draft, deadline_s)
+    draft.cache_plan = plan
     hold: Hold | None = None
     cap = 512
     if candidates:

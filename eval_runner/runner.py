@@ -195,7 +195,8 @@ def lookup_runner(plaintext: str) -> dict[str, object] | None:
         row = conn.execute(
             """
             SELECT k.id::text, k.team_id::text, k.rpm, t.policy, t.blocked_topics,
-                   t.budget_inr::text, t.budget_tokens, COALESCE(t.pinned_prompt, '')
+                   t.budget_inr::text, t.budget_tokens, COALESCE(t.pinned_prompt, ''),
+                   t.cache_enabled, t.cache_ttl_seconds, t.cache_threshold::text
             FROM api_keys k
             JOIN teams t ON t.id = k.team_id
             WHERE k.key_hash = %s AND k.revoked_at IS NULL AND t.name = %s
@@ -215,6 +216,9 @@ def lookup_runner(plaintext: str) -> dict[str, object] | None:
         "budget_tokens": int(row[6]),
         "budget_refill": False,
         "pinned_prompt": row[7] or "",
+        "cache_enabled": row[8],
+        "cache_ttl_seconds": row[9],
+        "cache_threshold": row[10],
     }
 
 
@@ -265,6 +269,9 @@ def mint_runner() -> tuple[str, dict[str, object]]:
         "budget_tokens": RUNNER_BUDGET_TOKENS,
         "budget_refill": False,
         "pinned_prompt": "",
+        "cache_enabled": True,
+        "cache_ttl_seconds": 600,
+        "cache_threshold": "0.97",
     }
     log.info("eval runner team ready team=%s", team_id)
     return plaintext, snapshot

@@ -37,8 +37,9 @@ class TraceDraft:
     Used by: gateway.chat, which creates it after auth and passes it through the provider
     loop. emit_trace sends it to Redis.
     Changing this: drops a field the worker inserts or the dashboard shows. request_id is the
-    gateway id, not the provider completion id.
-    Test: `uv run pytest tests/test_traces.py`.
+    gateway id, not the provider completion id. cache_store is the optional cache row. cache_plan
+    stays off the stream.
+    Test: `uv run pytest tests/test_traces.py tests/test_cache.py`.
     """
 
     request_id: str
@@ -63,6 +64,8 @@ class TraceDraft:
     status: str = "error"
     error_type: str | None = None
     emitted: bool = False
+    cache_store: dict[str, object] | None = None
+    cache_plan: object | None = None
 
     def event(self) -> dict[str, object]:
         """Return the JSON object stored in the stream. Omit messages when the body is off.
@@ -95,6 +98,8 @@ class TraceDraft:
         }
         if self.messages is not None:
             payload["messages"] = self.messages
+        if self.cache_store is not None:
+            payload["cache_store"] = self.cache_store
         return payload
 
 

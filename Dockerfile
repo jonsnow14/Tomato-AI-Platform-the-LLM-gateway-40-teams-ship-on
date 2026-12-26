@@ -4,10 +4,14 @@ WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    FASTEMBED_CACHE_PATH=/opt/fastembed \
+    CACHE_EMBED=fastembed
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && mkdir -p /opt/fastembed \
+    && python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='sentence-transformers/all-MiniLM-L6-v2', cache_dir='/opt/fastembed')"
 
 COPY gateway ./gateway
 COPY control ./control
@@ -19,7 +23,7 @@ COPY shared ./shared
 COPY migrations ./migrations
 
 RUN useradd --create-home --uid 10001 tomato \
-    && chown -R tomato:tomato /app
+    && chown -R tomato:tomato /app /opt/fastembed
 USER tomato
 
 CMD ["python", "-m", "gateway"]

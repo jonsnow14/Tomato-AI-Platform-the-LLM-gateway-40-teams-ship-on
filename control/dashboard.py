@@ -33,9 +33,9 @@ def _rate(part: int, whole: int) -> float:
     """Return part / whole, or 0 when whole is 0.
 
     Used by: _load for the error rate and the cache hit rate.
-    Changing this: divides by zero on an empty window, or reports a hit rate before phase 7
-    has cache hits.
-    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    Changing this: divides by zero on an empty window, or reports a hit rate that ignores
+    traces.cache_hit. The rate is hits divided by every row in the window.
+    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert tests/test_cache.py::test_same_team_hits_and_the_dashboard_shows_the_rate`.
     """
     if whole <= 0:
         return 0.0
@@ -246,8 +246,8 @@ async def dashboard(hours: int = 24) -> HTMLResponse:
     Used by: the control app. Caddy sends /dashboard to this process. The page does not read
     the Redis stream.
     Changing this: puts the trace insert on the hot path, or hides the call from its team.
-    Cache hit rate stays 0 until a later phase writes cache_hit.
-    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    Cache hit rate is hits divided by every row in the window, from traces.cache_hit.
+    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert tests/test_cache.py::test_same_team_hits_and_the_dashboard_shows_the_rate`.
     """
     data = await asyncio.to_thread(_load, hours)
     return HTMLResponse(_page(data))

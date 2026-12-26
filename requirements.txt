@@ -8,45 +8,114 @@ anyio==4.16.0
     # via
     #   fastapi
     #   httpx
+    #   httpx2
     #   starlette
 certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
+    #   requests
+charset-normalizer==3.5.3
+    # via requests
 click==8.5.1
-    # via uvicorn
+    # via
+    #   huggingface-hub
+    #   uvicorn
+colorama==0.4.6 ; sys_platform == 'win32'
+    # via
+    #   loguru
+    #   tqdm
 fastapi==0.168.4
     # via tomato-ai-platform
+fastembed==0.10.0
+    # via tomato-ai-platform
+filelock==4.7.0
+    # via huggingface-hub
+flatbuffers==26.12.11
+    # via onnxruntime
+fsspec==2026.9.0
+    # via huggingface-hub
 h11==0.16.0
     # via
     #   httpcore
+    #   httpcore2
     #   uvicorn
+hf-xet==1.8.2 ; platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'
+    # via huggingface-hub
 httpcore==1.0.9
     # via httpx
+httpcore2==2.18.2 ; sys_platform != 'emscripten'
+    # via httpx2
 httpx==0.29.0
     # via tomato-ai-platform
+httpx2==2.18.2
+    # via huggingface-hub
+httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
+    # via httpx2
+huggingface-hub==2.8.0
+    # via
+    #   fastembed
+    #   tokenizers
 idna==3.22
     # via
     #   anyio
     #   httpx
+    #   httpx2
+    #   requests
+loguru==0.8.0
+    # via fastembed
+mmh3==5.3.2
+    # via fastembed
+numpy==2.5.5
+    # via
+    #   fastembed
+    #   onnxruntime
+onnxruntime==1.32.0
+    # via fastembed
 opentelemetry-api==1.46.2
     # via fastapi
+packaging==26.4
+    # via
+    #   huggingface-hub
+    #   onnxruntime
+pillow==13.0.0
+    # via fastembed
+protobuf==7.37.1
+    # via onnxruntime
 psycopg==3.3.11
     # via tomato-ai-platform
 psycopg-binary==3.3.11 ; implementation_name != 'pypy'
     # via psycopg
+py-rust-stemmers==0.1.8
+    # via fastembed
 pydantic==2.14.4
     # via fastapi
 pydantic-core==2.50.5
     # via pydantic
+pyyaml==6.0.5
+    # via huggingface-hub
 redis==8.2.1
     # via tomato-ai-platform
+requests==2.34.2
+    # via fastembed
 starlette==1.11.2
     # via fastapi
+tokenizers==0.23.3
+    # via fastembed
+tqdm==4.70.2
+    # via
+    #   fastembed
+    #   huggingface-hub
+truststore==0.10.5 ; sys_platform != 'emscripten'
+    # via
+    #   httpcore2
+    #   httpx2
 typing-extensions==4.16.0
     # via
     #   anyio
     #   fastapi
+    #   httpx2
+    #   huggingface-hub
     #   opentelemetry-api
     #   psycopg
     #   pydantic
@@ -59,5 +128,9 @@ typing-inspection==0.4.5
     #   pydantic
 tzdata==2026.6 ; sys_platform == 'win32'
     # via psycopg
+urllib3==2.8.1
+    # via requests
 uvicorn==0.58.0
     # via tomato-ai-platform
+win32-setctime==1.2.1 ; sys_platform == 'win32'
+    # via loguru

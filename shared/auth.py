@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 
 import psycopg
 from redis.asyncio import Redis
@@ -19,12 +20,14 @@ class TeamKey:
     the two budgets.
 
     Used by: authenticate's return value, then gateway.chat for logging, policy order, the
-    usage record, the RPM and budget reserve, and prompt rendering. budget_refill is false
-    for eval teams. pinned_prompt is used when model is auto and the request names no prompt.
+    usage record, the RPM and budget reserve, prompt rendering, and the semantic cache.
+    budget_refill is false for eval teams. pinned_prompt is used when model is auto and the
+    request names no prompt. cache_enabled defaults on. A missing snapshot field keeps the
+    cache on, with a 10 minute TTL and a cosine threshold of 0.97.
     Changing this: adds or renames a field that authenticate must fill. Chat reads team_id and policy
     on every completion. A missing policy falls back to best_quality only in
     team_key_from_snapshot. A missing pinned_prompt means no automatic prompt.
-    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_prompts.py`.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_prompts.py tests/test_cache.py`.
     """
     team_id: str
     key_id: str
@@ -35,6 +38,9 @@ class TeamKey:
     budget_tokens: int
     budget_refill: bool = False
     pinned_prompt: str = ""
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = 600
+    cache_threshold: str = "0.97"
 
 
 def snapshot_redis_key(key_hash: str) -> str:
@@ -115,7 +121,8 @@ def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
             """
             SELECT k.id::text, k.team_id::text, k.rpm, t.policy,
                    t.blocked_topics, t.budget_inr::text, t.budget_tokens,
-                   COALESCE(t.pinned_prompt, '')
+                   COALESCE(t.pinned_prompt, ''),
+                   t.cache_enabled, t.cache_ttl_seconds, t.cache_threshold::text
             FROM api_keys k
             JOIN teams t ON t.id = k.team_id
             WHERE k.key_hash = %s AND k.revoked_at IS NULL
@@ -134,6 +141,9 @@ def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
         "budget_inr": row[5],
         "budget_tokens": int(row[6]),
         "pinned_prompt": row[7] or "",
+        "cache_enabled": row[8],
+        "cache_ttl_seconds": row[9],
+        "cache_threshold": row[10],
     }
 
 
@@ -152,6 +162,64 @@ def _refill_flag(value: object) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return False
+
+
+def _cache_enabled(snapshot: dict[str, object]) -> bool:
+    """Return whether this team may use the semantic cache. A missing field stays on.
+
+    Used by: team_key_from_snapshot. Eval-hook snapshots may omit the field.
+    Changing this: turns cache off for every existing Redis snapshot, or ignores an explicit
+    false. The strings 0, false, no, and off count as disabled. Any other present value is on.
+    Test: `uv run pytest tests/test_cache.py::test_a_team_with_cache_off_always_misses`.
+    """
+    if "cache_enabled" not in snapshot or snapshot.get("cache_enabled") is None:
+        return True
+    value = snapshot.get("cache_enabled")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in {"0", "false", "no", "off"}
+    return True
+
+
+def _cache_ttl(value: object) -> int:
+    """Return the cache TTL in seconds. A missing or bad value is 600.
+
+    Used by: team_key_from_snapshot. The worker stores expires_at from this many seconds.
+    Changing this: expires a row immediately, or keeps a row past the team's TTL.
+    A negative number falls back to 600.
+    Test: `uv run pytest tests/test_cache.py::test_same_team_hits_and_the_dashboard_shows_the_rate`.
+    """
+    if value is None:
+        return 600
+    try:
+        seconds = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 600
+    if seconds < 0:
+        return 600
+    return seconds
+
+
+def _cache_threshold(value: object) -> str:
+    """Return the cosine threshold as a decimal string. A missing or bad value is 0.97.
+
+    Used by: team_key_from_snapshot. The lookup compares similarity with this number.
+    Changing this: serves a weak neighbor, or refuses a row the team would have accepted.
+    Only values from 0 through 1 are kept.
+    Test: `uv run pytest tests/test_cache.py::test_a_second_neighbor_with_a_different_answer_is_a_miss`.
+    """
+    if value is None:
+        return "0.97"
+    try:
+        number = Decimal(str(value))
+    except Exception:
+        return "0.97"
+    if number < 0 or number > 1:
+        return "0.97"
+    return format(number, "f")
 
 
 def _pinned_prompt(value: object) -> str:
@@ -189,6 +257,9 @@ def team_key_from_snapshot(snapshot: dict[str, object]) -> TeamKey:
         budget_tokens=int(snapshot.get("budget_tokens") or 0),
         budget_refill=_refill_flag(snapshot.get("budget_refill")),
         pinned_prompt=_pinned_prompt(snapshot.get("pinned_prompt")),
+        cache_enabled=_cache_enabled(snapshot),
+        cache_ttl_seconds=_cache_ttl(snapshot.get("cache_ttl_seconds")),
+        cache_threshold=_cache_threshold(snapshot.get("cache_threshold")),
     )
 
 

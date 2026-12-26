@@ -1,6 +1,9 @@
 from gateway.chat import router as chat_router
+from shared.embed import load_embedder
 from shared.health import health_app
 from shared.ready import ping_redis
+
+load_embedder()
 
 
 async def _probe() -> None:
