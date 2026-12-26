@@ -25,6 +25,7 @@ from shared.auth import TeamKey, authenticate
 from shared.breaker import begin_call, latency_p50, quality_ranks, record_outcome, record_ttft, release_probe
 from shared.budgets import BudgetUnavailable, Hold, apply_usage, release_hold, request_deadline_s, reserve
 from shared.errors import error_response
+from shared.prompts import apply_prompt
 from shared.providers import Provider, load_providers
 from shared.routing import model_for, order_providers, pin_primary, retry_wait_s
 from shared.traces import TraceDraft, emit_trace, inr_for, new_trace, take_messages
@@ -691,15 +692,17 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     """Handle POST /v1/chat/completions: authenticate, validate, order providers, and walk
     them until one responds. The route uses response_model=None because the result is
     either JSON or a stream. RPM and budget are checked before any provider call.
-    A trace is enqueued after the outcome, with a 5 ms Redis budget.
+    A trace is enqueued after the outcome, with a 5 ms Redis budget. A named prompt is
+    rendered into the system message before the budget reserve.
 
     Used by: the gateway app, through the router included from gateway.app. Caddy sends /v1/* to
     this process.
     Changing this: changes the public completion contract. A tiny rpm returns 429 rate_limit_exceeded.
-    A tiny budget returns 429 budget_exceeded. All providers unconfigured and none failed
-    is 503 provider_not_configured. Any skip, retry exhaustion, or open breaker makes
-    the final 503 providers_unavailable. The trace insert stays off this path.
-    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py`.
+    A tiny budget returns 429 budget_exceeded. A missing named prompt is 400 prompt_not_found
+    and does not call a provider. All providers unconfigured and none failed is 503
+    provider_not_configured. Any skip, retry exhaustion, or open breaker makes the final
+    503 providers_unavailable. The trace insert stays off this path.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py`.
     """
     team, auth_error = await authenticate(request.headers.get("authorization"))
     if auth_error == "missing_api_key":
@@ -725,6 +728,11 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
 
     requested = str(body["model"])
     draft.requested_model = requested
+    prompt_error = await apply_prompt(body, team, request.headers.get("x-tomato-prompt"))
+    if prompt_error is not None:
+        draft.error_type = _error_code(prompt_error)
+        await emit_trace(draft)
+        return prompt_error
     stream = bool(body.get("stream"))
     providers = load_providers()
     names = [provider.name for provider in providers]

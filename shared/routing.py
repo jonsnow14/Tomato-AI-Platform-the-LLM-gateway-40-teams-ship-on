@@ -163,7 +163,7 @@ def _quality_names(providers: tuple[Provider, ...] | list[Provider], quality: di
     Unranked names keep that seed order after the ranked ones.
 
     Used by: order_providers when the policy is best_quality. Scores come from Redis hash
-    quality:rank, which this process does not write.
+    quality:rank. The eval runner writes that hash. This function only reads the map it is given.
     Changing this: changes the default team order. New teams are best_quality, so this is the order a
     normal request uses until an eval run writes ranks.
     Test: `uv run pytest tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies`.

@@ -1,19 +1,21 @@
-import logging
+import asyncio
 
+from eval_runner.runner import run_forever
+from shared.migrate import apply_migrations
 from shared.runtime import configure_logging
 
 
 def main() -> None:
-    """Log that the eval runner starts in phase 6, then exit 0. It does not score models.
+    """Apply migrations and score pending eval runs until SIGTERM or SIGINT.
 
-    Used by: python -m eval_runner. It is not a Compose service yet.
-    Changing this: makes the placeholder fail its exit check or start work that belongs to a later
-    phase.
-    Test: `uv run python -m eval_runner`.
+    Used by: python -m eval_runner. Compose does not start this process.
+    Changing this: makes the process exit before it scores a run, or skips migrations so
+    the first claim fails. The runner calls the gateway and does not call vendors itself.
+    Test: `uv run pytest tests/test_prompts.py`.
     """
     configure_logging()
-    logging.getLogger("eval-runner").info("eval-runner starts in phase 6")
-    raise SystemExit(0)
+    apply_migrations()
+    asyncio.run(run_forever())
 
 
 if __name__ == "__main__":

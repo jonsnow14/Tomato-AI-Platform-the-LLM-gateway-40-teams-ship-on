@@ -329,7 +329,7 @@ async def record_ttft(provider: str, ttft_ms: int) -> None:
 
 async def quality_ranks() -> dict[str, float]:
     """Read Redis hash quality:rank as provider name to score. A Redis error or a bad value
-    is skipped. This process does not write the hash.
+    is skipped. The eval runner writes the hash. This function only reads it.
 
     Used by: gateway.chat.chat_completions, which passes the map to order_providers for
     best_quality.

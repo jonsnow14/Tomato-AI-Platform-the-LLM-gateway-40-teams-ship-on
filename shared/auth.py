@@ -19,11 +19,12 @@ class TeamKey:
     the two budgets.
 
     Used by: authenticate's return value, then gateway.chat for logging, policy order, the
-    usage record, and the RPM and budget reserve. budget_refill is false for eval teams.
+    usage record, the RPM and budget reserve, and prompt rendering. budget_refill is false
+    for eval teams. pinned_prompt is used when model is auto and the request names no prompt.
     Changing this: adds or renames a field that authenticate must fill. Chat reads team_id and policy
     on every completion. A missing policy falls back to best_quality only in
-    team_key_from_snapshot.
-    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py`.
+    team_key_from_snapshot. A missing pinned_prompt means no automatic prompt.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_prompts.py`.
     """
     team_id: str
     key_id: str
@@ -33,6 +34,7 @@ class TeamKey:
     budget_inr: str
     budget_tokens: int
     budget_refill: bool = False
+    pinned_prompt: str = ""
 
 
 def snapshot_redis_key(key_hash: str) -> str:
@@ -112,7 +114,8 @@ def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
         row = conn.execute(
             """
             SELECT k.id::text, k.team_id::text, k.rpm, t.policy,
-                   t.blocked_topics, t.budget_inr::text, t.budget_tokens
+                   t.blocked_topics, t.budget_inr::text, t.budget_tokens,
+                   COALESCE(t.pinned_prompt, '')
             FROM api_keys k
             JOIN teams t ON t.id = k.team_id
             WHERE k.key_hash = %s AND k.revoked_at IS NULL
@@ -130,6 +133,7 @@ def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
         "blocked_topics": list(topics),
         "budget_inr": row[5],
         "budget_tokens": int(row[6]),
+        "pinned_prompt": row[7] or "",
     }
 
 
@@ -148,6 +152,19 @@ def _refill_flag(value: object) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return False
+
+
+def _pinned_prompt(value: object) -> str:
+    """Return the pinned prompt name, or an empty string when the snapshot has none.
+
+    Used by: team_key_from_snapshot. Eval-hook snapshots store an empty string.
+    Changing this: applies a prompt on auto when the team did not pin one, or drops a pin
+    the control plane stored. Only a string is accepted.
+    Test: `uv run pytest tests/test_prompts.py::test_auto_uses_the_pinned_prompt`.
+    """
+    if isinstance(value, str):
+        return value
+    return ""
 
 
 def team_key_from_snapshot(snapshot: dict[str, object]) -> TeamKey:
@@ -171,6 +188,7 @@ def team_key_from_snapshot(snapshot: dict[str, object]) -> TeamKey:
         budget_inr=str(snapshot.get("budget_inr") or "0"),
         budget_tokens=int(snapshot.get("budget_tokens") or 0),
         budget_refill=_refill_flag(snapshot.get("budget_refill")),
+        pinned_prompt=_pinned_prompt(snapshot.get("pinned_prompt")),
     )
 
 

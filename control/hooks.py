@@ -108,6 +108,7 @@ def _insert_team(body: EvalTeamIn) -> tuple[str, dict[str, object]]:
         "budget_inr": str(budget_inr),
         "budget_tokens": DEFAULT_BUDGET_TOKENS,
         "budget_refill": False,
+        "pinned_prompt": "",
     }
     log.info("eval team created team=%s", team_id)
     return plaintext, snapshot
