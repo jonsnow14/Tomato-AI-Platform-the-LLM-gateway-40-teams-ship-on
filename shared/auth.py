@@ -18,8 +18,8 @@ class TeamKey:
     """Frozen view of one accepted team key: team, key id, rpm, policy, blocked topics, and
     the two budgets.
 
-    Used by: authenticate's return value, then gateway.chat for logging, policy order, and the
-    usage record. Budgets are stored and not enforced yet.
+    Used by: authenticate's return value, then gateway.chat for logging, policy order, the
+    usage record, and the RPM and budget reserve. budget_refill is false for eval teams.
     Changing this: adds or renames a field that authenticate must fill. Chat reads team_id and policy
     on every completion. A missing policy falls back to best_quality only in
     team_key_from_snapshot.
@@ -32,6 +32,7 @@ class TeamKey:
     blocked_topics: tuple[str, ...]
     budget_inr: str
     budget_tokens: int
+    budget_refill: bool = False
 
 
 def snapshot_redis_key(key_hash: str) -> str:
@@ -132,6 +133,23 @@ def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
     }
 
 
+def _refill_flag(value: object) -> bool:
+    """Return whether this team refills its cap after 24 hours.
+
+    Used by: team_key_from_snapshot. Eval teams store false. An admin team stores true.
+    Changing this: refills a judge team whose budget_inr is meant to be exhausted, or stops an admin
+    refill. The strings 1, true, yes, and on count as true.
+    Test: `uv run pytest tests/test_budgets.py::test_eval_budget_does_not_refill tests/test_budgets.py::test_admin_budget_refills_after_a_day`.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
 def team_key_from_snapshot(snapshot: dict[str, object]) -> TeamKey:
     """Build a TeamKey from a snapshot dict. A missing policy becomes best_quality. Topics
     that are not a list become empty.
@@ -152,6 +170,7 @@ def team_key_from_snapshot(snapshot: dict[str, object]) -> TeamKey:
         blocked_topics=tuple(str(topic) for topic in topics),
         budget_inr=str(snapshot.get("budget_inr") or "0"),
         budget_tokens=int(snapshot.get("budget_tokens") or 0),
+        budget_refill=_refill_flag(snapshot.get("budget_refill")),
     )
 
 

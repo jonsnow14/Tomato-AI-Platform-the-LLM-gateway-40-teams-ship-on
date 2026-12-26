@@ -1,8 +1,9 @@
 """OpenAI-compatible chat completions. The gateway does not run tools.
 
-A request walks the team policy. Chaos and an open breaker skip a provider
-before any network call. Retries stay on one provider until a token is sent,
-then the next provider is called with a model id it lists.
+A request walks the team policy. RPM and a budget hold run before any provider
+call. Chaos and an open breaker skip a provider before any network call.
+Retries stay on one provider until a token is sent, then the next provider is
+called with a model id it lists.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from shared.auth import TeamKey, authenticate
 from shared.breaker import begin_call, latency_p50, quality_ranks, record_outcome, record_ttft, release_probe
+from shared.budgets import BudgetUnavailable, Hold, apply_usage, release_hold, request_deadline_s, reserve
 from shared.errors import error_response
 from shared.providers import Provider, load_providers
 from shared.routing import model_for, order_providers, pin_primary, retry_wait_s
@@ -54,10 +56,10 @@ MAX_RETRIES = 2
 DEADLINE_PAD_S = 2.0
 
 
-def _outbound_body(body: dict[str, object], model: str, stream: bool) -> dict[str, object]:
+def _outbound_body(body: dict[str, object], model: str, stream: bool, output_cap: int) -> dict[str, object]:
     """Build the JSON body sent to one provider. Force stream and
-    stream_options.include_usage on a stream. For gpt-6-luna with tools, set
-    reasoning_effort to none when the client did not.
+    stream_options.include_usage on a stream. Copy the reserved output cap into
+    max_tokens. For gpt-6-luna with tools, set reasoning_effort to none when the client did not.
 
     Used by: _one_provider, once per attempt. The client body is not forwarded whole.
     Changing this: drops a field the client sent, or stops forcing include_usage. The contract test
@@ -80,6 +82,9 @@ def _outbound_body(body: dict[str, object], model: str, stream: bool) -> dict[st
         payload["stream_options"] = merged
     else:
         payload["stream"] = False
+    payload["max_tokens"] = output_cap
+    if "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = output_cap
     return payload
 
 
@@ -251,12 +256,12 @@ async def _remember(
     requested: str,
     outbound: str,
     usage: object,
+    usage_source: str = "provider",
 ) -> None:
-    """Store the provider usage object when the response has an id and the usage value is
-    an object. A Redis error is logged and ignored.
+    """Store the usage object when the response has an id and the usage value is an object.
 
-    Used by: _one_provider after a non-stream success, and the stream generator in
-    _stream_response in its finally block.
+    Used by: _settle after a non-stream completion and after a stream finishes. usage_source is
+    provider or estimated.
     Changing this: stops the contract check that the stored usage equals the provider usage chunk, or
     writes invented counts when the provider sent none.
     Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage`.
@@ -264,7 +269,15 @@ async def _remember(
     if not request_id or not isinstance(usage, dict):
         return
     try:
-        await store_usage(request_id, team.team_id, provider.name, requested, outbound, usage)
+        await store_usage(
+            request_id,
+            team.team_id,
+            provider.name,
+            requested,
+            outbound,
+            usage,
+            usage_source=usage_source,
+        )
     except Exception as exc:
         log.warning("usage store failed (%s)", exc.__class__.__name__)
 
@@ -356,12 +369,81 @@ async def _send(
     return _Attempt(kind="stream", client=client, upstream=response, started=started)
 
 
+def _assistant_text(payload: dict[str, object]) -> str:
+    """Join assistant content strings from a completion or one stream chunk.
+
+    Used by: _settle, to estimate output tokens when the provider omits usage.
+    Changing this: changes the estimated completion_tokens. Provider usage still wins when present.
+    Test: `uv run pytest tests/test_budgets.py::test_stream_stores_provider_usage`.
+    """
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        return ""
+    parts: list[str] = []
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            parts.append(str(message["content"]))
+        delta = choice.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+            parts.append(str(delta["content"]))
+    return "".join(parts)
+
+
+async def _settle(
+    hold: Hold | None,
+    team: TeamKey,
+    provider: Provider,
+    requested: str,
+    outbound: str,
+    provider_request_id: str,
+    usage: object,
+    output_text: str,
+) -> None:
+    """Debit the hold from provider usage, or from a local estimate, and store that usage.
+
+    Used by: _one_provider after a non-stream completion, and the stream generator in its finally
+    block. A 503 leaves the hold for expiry and does not call this.
+    Changing this: charges an estimate when the provider sent usage, or leaves a finished call holding
+    budget until the deadline plus 30 seconds.
+    Test: `uv run pytest tests/test_budgets.py::test_stream_stores_provider_usage tests/test_budgets.py::test_a_dead_request_holds_budget_until_expiry`.
+    """
+    if hold is None or hold.settled:
+        return
+    charged = await apply_usage(hold, provider, outbound, usage, output_text)
+    if charged is None:
+        return
+    source, payload = charged
+    request_id = provider_request_id or (hold.request_id if source == "estimated" else "")
+    await _remember(request_id, team, provider, requested, outbound, payload, source)
+
+
+async def _release(hold: Hold | None) -> None:
+    """Drop a hold without debiting, once.
+
+    Used by: _one_provider when the provider returns a 4xx that is not a missing model.
+    Changing this: keeps the reserved amount until expiry after a client error, or debits a call with
+    no completion usage.
+    Test: `uv run pytest tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
+    """
+    if hold is None or hold.settled:
+        return
+    try:
+        await release_hold(hold)
+    except Exception as exc:
+        log.warning("budget release failed (%s)", exc.__class__.__name__)
+    hold.settled = True
+
+
 def _stream_response(
     attempt: _Attempt,
     team: TeamKey,
     provider: Provider,
     requested: str,
     outbound: str,
+    hold: Hold | None,
 ) -> StreamingResponse:
     """Wrap an open provider stream as a StreamingResponse. Forward lines, copy usage from
     the chunks, and record the breaker outcome when the generator finishes.
@@ -389,6 +471,7 @@ def _stream_response(
         """
         request_id = ""
         usage: object = None
+        output_text = ""
         failed = False
         first_at: float | None = None
         try:
@@ -407,6 +490,7 @@ def _stream_response(
                                 request_id = str(chunk["id"])
                             if isinstance(chunk.get("usage"), dict):
                                 usage = chunk["usage"]
+                            output_text += _assistant_text(chunk)
                 yield (line + "\n").encode()
         except (GeneratorExit, asyncio.CancelledError):
             raise
@@ -424,7 +508,7 @@ def _stream_response(
                     await record_ttft(provider.name, int((mark - attempt.started) * 1000))
             except Exception as exc:
                 log.warning("stream outcome failed (%s)", exc.__class__.__name__)
-            await _remember(request_id, team, provider, requested, outbound, usage)
+            await _settle(hold, team, provider, requested, outbound, request_id, usage, output_text)
             await response.aclose()
             await client.aclose()
 
@@ -444,6 +528,8 @@ async def _one_provider(
     stream: bool,
     deadline: float,
     probing: bool,
+    output_cap: int,
+    hold: Hold | None,
 ) -> JSONResponse | StreamingResponse | None:
     """Try one provider until it returns a client response, exhausts two retries, swaps a
     missing model once, or runs out of deadline. Return None to move to the next
@@ -465,7 +551,7 @@ async def _one_provider(
             if probing:
                 await release_probe(provider.name)
             return None
-        payload = _outbound_body(body, model, stream)
+        payload = _outbound_body(body, model, stream, output_cap)
         log.info(
             "completion team=%s provider=%s requested=%s outbound=%s stream=%s",
             team.team_id,
@@ -483,21 +569,17 @@ async def _one_provider(
                 parsed = json.loads(data)
             except json.JSONDecodeError:
                 parsed = None
-            if isinstance(parsed, dict):
-                await _remember(
-                    str(parsed.get("id") or ""),
-                    team,
-                    provider,
-                    requested,
-                    model,
-                    parsed.get("usage"),
-                )
+            text = _assistant_text(parsed) if isinstance(parsed, dict) else ""
+            usage = parsed.get("usage") if isinstance(parsed, dict) else None
+            provider_id = str(parsed.get("id") or "") if isinstance(parsed, dict) else ""
+            await _settle(hold, team, provider, requested, model, provider_id, usage, text)
             return attempt.response
         if attempt.kind == "stream":
-            return _stream_response(attempt, team, provider, requested, model)
+            return _stream_response(attempt, team, provider, requested, model, hold)
         if attempt.kind == "client" and attempt.response is not None:
             if probing:
                 await release_probe(provider.name)
+            await _release(hold)
             return attempt.response
         if attempt.kind == "model":
             # A missing model is not a breaker failure. Retry once on this provider's default.
@@ -528,11 +610,12 @@ async def _one_provider(
 async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
     """Handle POST /v1/chat/completions: authenticate, validate, order providers, and walk
     them until one responds. The route uses response_model=None because the result is
-    either JSON or a stream.
+    either JSON or a stream. RPM and budget are checked before any provider call.
 
     Used by: the gateway app, through the router included from gateway.app. Caddy sends /v1/* to
     this process.
-    Changing this: changes the public completion contract. All providers unconfigured and none failed
+    Changing this: changes the public completion contract. A tiny rpm returns 429 rate_limit_exceeded.
+    A tiny budget returns 429 budget_exceeded. All providers unconfigured and none failed
     is 503 provider_not_configured. Any skip, retry exhaustion, or open breaker makes
     the final 503 providers_unavailable.
     Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py`.
@@ -560,7 +643,30 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     quality = await quality_ranks()
     order = pin_primary(order_providers(providers, team.policy, latency, quality), requested)
     timeout_s = max(provider.timeout_s for provider in providers) if providers else 60.0
-    deadline = time.monotonic() + timeout_s * (MAX_RETRIES + 1) + DEADLINE_PAD_S
+    deadline_s = request_deadline_s(timeout_s, MAX_RETRIES, DEADLINE_PAD_S)
+    deadline = time.monotonic() + deadline_s
+    candidates = [provider for provider in order if provider.api_key and provider.name != chaos]
+    hold: Hold | None = None
+    cap = 512
+    if candidates:
+        try:
+            decision = await reserve(team, body, candidates, requested, deadline_s)
+        except BudgetUnavailable:
+            return error_response(503, "Budget check failed", "server_error", "budget_unavailable")
+        if decision.kind == "rpm":
+            log.info("rpm rejected team=%s key=%s", team.team_id, team.key_id)
+            return error_response(
+                429,
+                "Rate limit exceeded",
+                "rate_limit_exceeded",
+                "rate_limit_exceeded",
+                headers={"Retry-After": str(decision.retry_after)},
+            )
+        if decision.kind != "ok" or decision.hold is None:
+            log.info("budget rejected team=%s", team.team_id)
+            return error_response(429, "Team budget exceeded", "budget_exceeded", "budget_exceeded")
+        hold = decision.hold
+        cap = hold.output_cap
     saw_unconfigured = False
     saw_failure = False
 
@@ -571,8 +677,8 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         if not provider.api_key:
             saw_unconfigured = True
             continue
-        decision = await begin_call(provider.name)
-        if decision == "skip":
+        gate = await begin_call(provider.name)
+        if gate == "skip":
             log.info("breaker skip provider=%s team=%s", provider.name, team.team_id)
             saw_failure = True
             continue
@@ -584,7 +690,9 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             team.policy,
             stream,
             deadline,
-            probing=decision == "probe",
+            probing=gate == "probe",
+            output_cap=cap,
+            hold=hold,
         )
         if outcome is not None:
             return outcome

@@ -32,24 +32,30 @@ async def store_usage(
     requested_model: str,
     outbound_model: str,
     usage: dict[str, object],
+    usage_source: str = "provider",
 ) -> None:
-    """Save the provider usage object and the routing facts under usage:<request id> for
-    one day. The usage object is copied as the provider sent it.
+    """Save the usage object, its source, and the routing facts under usage:<request id>.
 
-    Used by: gateway.chat._remember after a non-stream completion and after a stream finishes.
-    Changing this: changes the record the phase 1 exit check compares to the provider usage chunk.
-    Inventing token counts here would hide a provider that omitted usage. A missing
-    request id is ignored by the caller.
-    Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider`.
+    Used by: gateway.chat._remember after a completion. usage_source is provider when the token
+    counts came from the provider, and estimated when they did not.
+    Changing this: changes the record compared with the provider usage chunk. Copy the provider object
+    through unchanged. A missing request id is ignored by the caller.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_budgets.py::test_stream_stores_provider_usage`.
     """
-    payload = {
+    payload: dict[str, object] = {
         "request_id": request_id,
         "team_id": team_id,
         "provider": provider,
         "requested_model": requested_model,
         "outbound_model": outbound_model,
         "usage": usage,
+        "usage_source": usage_source,
     }
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int):
+        payload["prompt_tokens"] = prompt_tokens
+        payload["completion_tokens"] = completion_tokens
     client = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
     try:
         await client.set(usage_redis_key(request_id), json.dumps(payload), ex=USAGE_TTL_SECONDS)
