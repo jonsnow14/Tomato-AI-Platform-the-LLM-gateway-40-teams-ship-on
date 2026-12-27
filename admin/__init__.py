@@ -1,1 +1,1 @@
-"""Server-rendered admin pages. Control serves them in a later phase."""
+"""Server-rendered admin pages. The control process serves them."""

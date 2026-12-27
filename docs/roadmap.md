@@ -1,6 +1,6 @@
 # Tomato AI Platform — solution roadmap
 
-Hackathon build plan for the internal LLM gateway. The build starts **25 December 2026, 13:00 IST** (after noon) and finishes at **midnight on 26 December 2026**. Mandatory work (phases 0–9) is done by 23:00 that night. Phase 10 uses the last hour. The night of the 25th, 23:00–08:00, is off the clock.
+Hackathon build plan for the internal LLM gateway. The build starts **25 December 2026, 13:00 IST** (after noon). The scored core (phases 0–9) is done by 23:00 on 26 December. Phase 10 uses the last hour of that night. Phase 11, the Vercel public origin, finishes by **20:00 IST on 27 December 2026** (8pm). The night of the 25th, 23:00–08:00, is off the clock.
 
 Points decide the order: ship the contract and the chaos tests first, then the features judges can see in a trace. Service boundaries, data flow, and diagrams live in [ARCHITECTURE.md](ARCHITECTURE.md). Where this roadmap and that document disagree on the public ingress, fallback model choice, budget holds, cache hit rule, or the refund-agent token map, this roadmap wins.
 
@@ -12,8 +12,8 @@ Times below are IST.
 | --- | --- | --- |
 | Language | Python 3.12, FastAPI | One language covers the gateway, control plane, eval runner, and refund agent. SSE and tool calls are straightforward. |
 | Processes | `gateway`, `control`, `trace-worker`, `eval-runner`, `refund-agent`, `admin` | Matches the expected services. Same image, different commands. |
-| Ingress | Caddy, public ports 80 and 443 only | Judges use one origin for `/v1/*` and `/api/eval/*`. |
-| Deploy | One VM, `docker compose`, `restart: unless-stopped` | The live link has to answer in an incognito window through 31 Jan. |
+| Ingress | Caddy on the VM, ports 80 and 443 only. From phase 11 the URL judges open is the Vercel origin, which rewrites to that Caddy. | Judges use one origin for `/v1/*` and `/api/eval/*`. `vercel.app` cannot CNAME to a VM. |
+| Deploy | One always-on VM, `docker compose`, `restart: unless-stopped`, plus a Vercel Hobby project that is only the front door | The live link has to answer in an incognito window through 31 Jan. The gateway is not a Vercel function. |
 | Control data | Postgres 16 + pgvector | Teams, keys, policies, prompts, evals, traces, and embeddings in one database. |
 | Hot-path state | Redis | API-key cache, RPM, budget balances, in-flight holds, circuit breaker, trace stream. |
 | Queue | Redis Streams | Trace emit is one `XADD`. No extra broker. |
@@ -27,7 +27,7 @@ Go is a later swap for the gateway process only if the tool-stream overhead targ
 
 Keep these shapes exact. Turn test hooks on only when `TOMATO_EVAL_HOOKS=1`. Otherwise `POST /api/eval/team` and `GET /api/eval/providers` return 404.
 
-Caddy is the only public listener. Both of these are on that origin:
+Judges open one origin. Caddy is the only listener on the VM. From phase 11 that origin is the Vercel URL, and Vercel rewrites to the Caddy routes below. Both of these are on that origin:
 
 | Public path | Upstream |
 | --- | --- |
@@ -68,8 +68,9 @@ Our provider names are `xai`, `groq`, `sarvam`, and `openai`. A known model id s
 | 26 Dec 2026 | 20:00–21:30 | 8 Refund agent | A refund runs only through the gateway. Phone search works from the agent token map. Traces show the token. |
 | 26 Dec 2026 | 21:30–23:00 | 9 Judge script and deploy | Compose is up on the VM. One public origin. Automated brief checks are green. |
 | 26 Dec 2026 | 23:00–24:00 | 10 Load test, admin, shadow, MCP | Tool-stream overhead and cache-lookup p95 are both in the README. MCP answers who spent the most yesterday. |
+| 27 Dec 2026 | by 20:00 | 11 Vercel public origin | `https://….vercel.app` answers `/healthz` and the same routes as Caddy. `PUBLIC_ORIGIN` is that URL. Compose stays on the VM. |
 
-Slip rule: if a phase misses its window, cut scope inside that phase and keep the clock. Phase 10 is the only phase that can shrink to nothing. Phases 0–9 stay on the calendar because they are the scored core. The build is complete at **midnight on 26 December 2026**.
+Slip rule: if a phase misses its window, cut scope inside that phase and keep the clock. Phase 10 is the only phase that can shrink to nothing. Phases 0–9 stay on the calendar because they are the scored core. Phase 11 is the public contest link and stays on the calendar. The scored core is complete at **midnight on 26 December 2026**. The build is complete at **20:00 IST on 27 December 2026**.
 
 ## Where the hot path ends
 
@@ -361,7 +362,7 @@ Exit: "refund order 1001" returns a decision grounded in the mock row, and the d
 
 ### Phase 9 — Judge script and deploy
 
-**When:** 26 December 2026, 21:30–23:00 IST. Mandatory scope ends here.
+**When:** 26 December 2026, 21:30–23:00 IST. Scored gateway scope ends here. The public contest link is phase 11.
 
 Automated tests in `tests/` hit `PUBLIC_ORIGIN` only:
 
@@ -386,7 +387,7 @@ Automated tests in `tests/` hit `PUBLIC_ORIGIN` only:
 
 ### Phase 10 — Load test, admin, shadow, MCP
 
-**When:** 26 December 2026, 23:00–24:00 IST. This is the only phase that may shrink. The build still ends at midnight.
+**When:** 26 December 2026, 23:00–24:00 IST. This is the only phase that may shrink. The scored core still ends at midnight. The public link is phase 11.
 
 In this order:
 
@@ -394,6 +395,22 @@ In this order:
 2. **G1 admin UI.** Teams, create key, set budget, set policy, set blocked topics, promote a prompt. Read-only is acceptable if time is short.
 3. **G3 shadow.** Policy field `shadow_model`. After the client response is closed, the gateway fires a non-blocking copy at the provider that lists `shadow_model`, using that id or that provider's policy default. The client never sees the shadow body. The worker writes a comparison (output length, latency, ₹).
 4. **Bonus MCP.** A small MCP server with one tool, `top_spend(day)`, answering "which team spent the most yesterday?" from the trace table. This is the cheapest +30. Hindi PII and online A/B wait until that tool works.
+
+### Phase 11 — Vercel public origin
+
+**When:** 27 December 2026, finished by 20:00 IST (8pm).
+
+The compose stack stays on one always-on VM. This laptop is not that VM. Caddy remains the only listener on the VM. Do not run the gateway, control plane, Postgres, Redis, or the workers as Vercel functions.
+
+A Vercel Hobby project is the public front door only:
+
+1. The contest link is the project's `https://….vercel.app` URL. Do not attach a custom domain to the VM. `vercel.app` cannot CNAME to a VM, so the link judges open is the Vercel URL.
+2. Rewrites send `/healthz`, `/v1/*`, `/api/eval/*`, `/api/prompts` and `/api/prompts/*`, `/admin`, and `/dashboard` to the VM origin. Same path, same method, same body.
+3. `PUBLIC_ORIGIN` is that Vercel URL. Vendor keys stay in the VM `.env`. Vercel stores the upstream origin, not the vendor keys.
+4. The VM costs nothing through 31 January. Vercel Hobby does not charge; past the included quota it pauses. Do not turn on a paid Vercel plan or a billed VM size.
+5. The README run section names the Vercel URL as the public origin and says the compose stack is on the VM.
+
+Exit: an incognito window on the Vercel URL gets the gateway `GET /healthz`. `POST /v1/chat/completions` and `POST /api/eval/team` both answer on that same URL. `PUBLIC_ORIGIN` set to that URL makes `uv run pytest tests/test_judge.py` green.
 
 ## Walkthrough answers
 
@@ -416,7 +433,7 @@ On tool and agent traffic, vendor quota breaks first. That traffic never touches
 - Hindi PII, until the bonus slot is free.
 - A second vector database. pgvector is the cache.
 - Signing commits. This clone has `commit.gpgsign=false` locally because the SSH passphrase is unavailable.
-- Hosting on Vercel. The process set needs a VM that can run Postgres, Redis, and the workers.
+- Running the gateway, Postgres, Redis, or the workers as Vercel functions. Vercel is the public front door only (phase 11). The process set still needs a VM.
 
 ## Build order on one page
 
@@ -433,3 +450,4 @@ On tool and agent traffic, vendor quota breaks first. That traffic never touches
 | 8 | 26 Dec, 21:30 | Refund agent, request-scoped token map, gateway-only vendor calls. |
 | 9 | 26 Dec, 23:00 | Judge tests against one public origin. README run steps. |
 | 10 | 26 Dec, 24:00 | Tool-stream overhead, cache-lookup p95, admin UI, shadow, MCP spend tool. |
+| 11 | 27 Dec, 20:00 | Vercel Hobby front door. Compose stays on a free always-on VM. `PUBLIC_ORIGIN` is the `*.vercel.app` URL. |

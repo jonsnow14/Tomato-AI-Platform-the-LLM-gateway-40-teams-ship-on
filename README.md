@@ -39,7 +39,7 @@ The build schedule and the exact judge contract are in the [roadmap](docs/roadma
 
 ## Run
 
-The public URL is `PUBLIC_ORIGIN`. Caddy is the only process that publishes ports, and it publishes 80 and 443. `/healthz` and `/v1/*` go to the gateway. `/api/eval/*`, `/api/prompts`, `/admin`, and `/dashboard` go to the control plane.
+The public origin, `PUBLIC_ORIGIN`, is the Vercel project's `https://….vercel.app` URL. The Docker Compose stack runs on a free always-on VM, and Vercel rewrites public requests to that VM. On the VM, Caddy is the only process that publishes ports, and it publishes 80 and 443. `/healthz` and `/v1/*` go to the gateway. `/api/eval/*`, `/api/prompts`, `/admin`, and `/dashboard` go to the control plane.
 
 This repository is built on a machine that does not deploy that URL. On the VM that will:
 
@@ -63,7 +63,7 @@ The host `.env` names are:
 | `DATABASE_URL` | Postgres for teams, prompts, traces, and the cache. |
 | `REDIS_URL` | Redis for keys, RPM, budgets, the breaker, and traces. |
 | `TOMATO_EVAL_HOOKS` | `1` turns on `POST /api/eval/team` and `GET /api/eval/providers`. The default is `0`, which returns 404. |
-| `PUBLIC_ORIGIN` | The origin judges call. One host for chat, eval, prompts, and the dashboard. |
+| `PUBLIC_ORIGIN` | The Vercel project's `https://….vercel.app` URL. One host for chat, eval, prompts, and the dashboard. |
 
 Provider names used by routing and by `X-Tomato-Chaos: fail-provider=<name>` are `xai`, `groq`, `sarvam`, and `openai`. `auto` and an unknown model id follow the team policy. A known model id stays on the provider that lists it. The policy defaults are:
 
@@ -77,9 +77,59 @@ Provider names used by routing and by `X-Tomato-Chaos: fail-provider=<name>` are
 The judge checks call `PUBLIC_ORIGIN` only:
 
 ```bash
-PUBLIC_ORIGIN=https://your-public-origin uv run pytest tests/test_judge.py
+PUBLIC_ORIGIN=https://your-project.vercel.app uv run pytest tests/test_judge.py
 ```
 
 Set `TOMATO_EVAL_HOOKS=1` on that origin before the run. The other files under `tests/` call the apps in process. When `PUBLIC_ORIGIN` is unset, `tests/test_judge.py` starts a local origin for the duration of that file so the same checks can run on a build machine.
 
-The two load-test numbers are not in this section yet.
+### Vercel public origin
+
+The Vercel Hobby project is only the public front door. Its root directory is `deploy/vercel`, which contains static files and rewrite configuration. The gateway, control plane, Postgres, Redis, and workers remain in Docker Compose on the VM. Use a VM that remains free through 31 January, and keep Vercel on the Hobby plan.
+
+1. On the VM, start Compose as described above. Keep vendor keys in the VM's `.env`. Allow inbound traffic to Caddy on ports 80 and 443 only.
+2. From the repository root, generate the Vercel rewrites with the VM's actual origin:
+
+   ```bash
+   VM_ORIGIN=http://<VM-public-IP> python3 scripts/vercel_config.py
+   ```
+
+   This writes `deploy/vercel/vercel.json`. The checked-in default fails its build until this command is run. Do not put vendor keys in the Vercel project. The current Caddy configuration serves public HTTP on port 80; its HTTPS site is only for `localhost`. An HTTP upstream sends API keys and request bodies unencrypted between Vercel and the VM, so use an HTTPS upstream if the VM has a publicly trusted certificate.
+3. Create or link a Vercel Hobby project from `deploy/vercel`, then deploy that directory:
+
+   ```bash
+   cd deploy/vercel
+   vercel link
+   vercel --prod
+   ```
+
+   If the project is connected to Git instead, set its Root Directory to `deploy/vercel` and include the generated `vercel.json` in the repository. Regenerate the file and redeploy whenever the VM origin changes.
+4. Disable Vercel Deployment Protection for the production URL so an incognito visitor can open it. Use the project's `vercel.app` URL; do not attach a custom domain to the VM.
+5. Set `PUBLIC_ORIGIN` in the VM's `.env` to that Vercel URL and run `docker compose up -d --wait` on the VM.
+6. In an incognito window, open `/healthz` on the Vercel URL. With `TOMATO_EVAL_HOOKS=1` on the VM, run the judge checks above.
+
+The rewrites preserve the path, method, query string, and body for `/healthz`, `/v1/*`, `/api/eval/*`, `/api/prompts`, `/api/prompts/*`, `/admin`, and `/dashboard`. Admin and dashboard subpaths are also forwarded. CDN caching is disabled for these responses.
+
+### Load test
+
+Set `DATABASE_URL` to a Postgres server where the user can create and drop databases, and set `REDIS_URL`, then run:
+
+```bash
+uv run python -m scripts.load_overhead
+```
+
+The command creates and drops its own database, uses a private Redis server or an empty Redis logical database, and sends all provider calls to a local mock. It warms up with 50 streams and then measures 50 concurrent tool streams.
+
+- Tool-stream gateway overhead p95: **980.69 ms** (target: under 50 ms; this run missed the target).
+- Cache-eligible lookup p95: **15.02 ms** (50 lookups using the offline hash embedder, because FastEmbed weights were not available locally; no 50 ms target).
+
+### Admin, shadow, and MCP
+
+Open `/admin` on the control plane to create teams and API keys, set budgets and routing policies, set blocked topics, and promote prompts. Set a team's shadow model in its policy form. The team page shows recent shadow comparisons beside the primary request.
+
+Start the spend MCP server over stdio with `DATABASE_URL` set:
+
+```bash
+uv run python -m mcp_spend
+```
+
+Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.

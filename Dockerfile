@@ -19,6 +19,8 @@ COPY worker ./worker
 COPY eval_runner ./eval_runner
 COPY agent ./agent
 COPY admin ./admin
+COPY scripts ./scripts
+COPY mcp_spend ./mcp_spend
 COPY shared ./shared
 COPY migrations ./migrations
 

@@ -12,6 +12,7 @@ import psycopg
 from redis.asyncio import Redis
 
 from shared.keys import hash_key, parse_bearer
+from shared.redis_client import command_client
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,8 @@ class TeamKey:
     budget_refill is false for eval teams. pinned_prompt is used when model is auto and the
     request names no prompt. cache_enabled defaults on. A missing snapshot field keeps the
     cache on, with a 10 minute TTL and a cosine threshold of 0.97.
+    shadow_model is empty unless an admin set one. The gateway copies the request to that
+    model only after the client response is closed.
     Changing this: adds or renames a field that authenticate must fill. Chat reads team_id and policy
     on every completion. A missing policy falls back to best_quality only in
     team_key_from_snapshot. A missing pinned_prompt means no automatic prompt.
@@ -41,6 +44,7 @@ class TeamKey:
     cache_enabled: bool = True
     cache_ttl_seconds: int = 600
     cache_threshold: str = "0.97"
+    shadow_model: str = ""
 
 
 def snapshot_redis_key(key_hash: str) -> str:
@@ -55,16 +59,14 @@ def snapshot_redis_key(key_hash: str) -> str:
 
 
 def _client() -> Redis:
-    """Open a Redis client from REDIS_URL with decoded responses and a 2 second connect
-    timeout.
+    """Return the shared Redis client for this event loop.
 
-    Used by: write_snapshot and read_snapshot. The breaker and usage modules open their own
-    clients.
-    Changing this: changes auth's Redis connection. decode_responses=False would store bytes and break
-    the JSON snapshot. A missing REDIS_URL raises at call time.
+    Used by: write_snapshot and read_snapshot. RPM and budget commands use the same pool.
+    Changing this: opens a connection per snapshot read. decode_responses stays on so the
+    snapshot is text. Callers must not close the client after one command.
     Test: `uv run pytest tests/test_gateway_contract.py::test_hooks_create_a_key_and_list_providers`.
     """
-    return Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
+    return command_client()
 
 
 async def write_snapshot(key_hash: str, snapshot: dict[str, object]) -> None:
@@ -77,11 +79,23 @@ async def write_snapshot(key_hash: str, snapshot: dict[str, object]) -> None:
     reads Redis first.
     Test: `uv run pytest tests/test_routing.py::test_cheapest_and_measured_fastest_pick_that_providers_default`.
     """
-    client = _client()
-    try:
-        await client.set(snapshot_redis_key(key_hash), json.dumps(snapshot))
-    finally:
-        await client.aclose()
+    await _client().set(snapshot_redis_key(key_hash), json.dumps(snapshot))
+
+
+def snapshot_from_raw(raw: object) -> dict[str, object] | None:
+    """Parse one Redis snapshot value. Return None when it is empty or not a JSON object.
+
+    Used by: read_snapshot, and gateway.chat._route_bundle after the bundled GET.
+    Changing this: accepts a list or a string as a team, or drops a valid object. A non-object
+    still misses through to Postgres. Invalid JSON still raises, matching a direct GET.
+    Test: `uv run pytest tests/test_gateway_contract.py::test_missing_and_unknown_keys_are_rejected`.
+    """
+    if not isinstance(raw, (str, bytes)) or raw == "" or raw == b"":
+        return None
+    loaded = json.loads(raw)
+    if not isinstance(loaded, dict):
+        return None
+    return loaded
 
 
 async def read_snapshot(key_hash: str) -> dict[str, object] | None:
@@ -93,17 +107,7 @@ async def read_snapshot(key_hash: str) -> dict[str, object] | None:
     valid until this snapshot is deleted; revocation is not implemented.
     Test: `uv run pytest tests/test_gateway_contract.py::test_missing_and_unknown_keys_are_rejected`.
     """
-    client = _client()
-    try:
-        raw = await client.get(snapshot_redis_key(key_hash))
-    finally:
-        await client.aclose()
-    if not raw:
-        return None
-    loaded = json.loads(raw)
-    if not isinstance(loaded, dict):
-        return None
-    return loaded
+    return snapshot_from_raw(await _client().get(snapshot_redis_key(key_hash)))
 
 
 def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
@@ -122,7 +126,8 @@ def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
             SELECT k.id::text, k.team_id::text, k.rpm, t.policy,
                    t.blocked_topics, t.budget_inr::text, t.budget_tokens,
                    COALESCE(t.pinned_prompt, ''),
-                   t.cache_enabled, t.cache_ttl_seconds, t.cache_threshold::text
+                   t.cache_enabled, t.cache_ttl_seconds, t.cache_threshold::text,
+                   t.budget_refill, COALESCE(t.shadow_model, '')
             FROM api_keys k
             JOIN teams t ON t.id = k.team_id
             WHERE k.key_hash = %s AND k.revoked_at IS NULL
@@ -140,10 +145,12 @@ def load_snapshot_postgres(key_hash: str) -> dict[str, object] | None:
         "blocked_topics": list(topics),
         "budget_inr": row[5],
         "budget_tokens": int(row[6]),
+        "budget_refill": bool(row[11]),
         "pinned_prompt": row[7] or "",
         "cache_enabled": row[8],
         "cache_ttl_seconds": row[9],
         "cache_threshold": row[10],
+        "shadow_model": row[12] or "",
     }
 
 
@@ -222,6 +229,19 @@ def _cache_threshold(value: object) -> str:
     return format(number, "f")
 
 
+def _optional_text(value: object) -> str:
+    """Return a snapshot string, or an empty string when the value is not text.
+
+    Used by: team_key_from_snapshot for shadow_model. A missing field means no shadow call.
+    Changing this: sends a shadow request when the team did not set a model, or drops a model
+    the admin page stored. Only a string is accepted.
+    Test: `uv run pytest tests/test_shadow.py::test_shadow_copy_is_absent_from_the_client_body`.
+    """
+    if isinstance(value, str):
+        return value
+    return ""
+
+
 def _pinned_prompt(value: object) -> str:
     """Return the pinned prompt name, or an empty string when the snapshot has none.
 
@@ -260,10 +280,16 @@ def team_key_from_snapshot(snapshot: dict[str, object]) -> TeamKey:
         cache_enabled=_cache_enabled(snapshot),
         cache_ttl_seconds=_cache_ttl(snapshot.get("cache_ttl_seconds")),
         cache_threshold=_cache_threshold(snapshot.get("cache_threshold")),
+        shadow_model=_optional_text(snapshot.get("shadow_model")),
     )
 
 
-async def authenticate(header: str | None) -> tuple[TeamKey | None, str | None]:
+async def authenticate(
+    header: str | None,
+    snapshot: dict[str, object] | None = None,
+    *,
+    from_cache: bool = False,
+) -> tuple[TeamKey | None, str | None]:
     """Resolve an Authorization header to a TeamKey. Return (None, missing_api_key) or
     (None, invalid_api_key) when it does not.
 
@@ -271,14 +297,16 @@ async def authenticate(header: str | None) -> tuple[TeamKey | None, str | None]:
     first. A Postgres hit is copied back to Redis, and a failed copy is ignored.
     Changing this: changes who receives 401 and which policy the router uses. Do not log the plaintext
     key. A Redis hit ignores a later SQL change until the snapshot is rewritten or
-    deleted.
+    deleted. from_cache=True uses the snapshot argument and skips the GET. That argument
+    may be None, which is a confirmed miss. The default still reads Redis.
     Test: `uv run pytest tests/test_gateway_contract.py::test_missing_and_unknown_keys_are_rejected tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider`.
     """
     token = parse_bearer(header)
     if token is None:
         return None, "missing_api_key"
     key_hash = hash_key(token)
-    snapshot = await read_snapshot(key_hash)
+    if not from_cache:
+        snapshot = await read_snapshot(key_hash)
     if snapshot is None:
         snapshot = await asyncio.to_thread(load_snapshot_postgres, key_hash)
         if snapshot is None:

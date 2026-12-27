@@ -7,7 +7,8 @@ provider. Chaos and an open breaker skip a provider before any network call.
 A JSON schema is validated after the provider answers, with one repair call.
 Retries stay on one provider until a token is sent, then the next provider is
 called with a model id it lists. The trace is a best-effort Redis enqueue after
-the outcome, not a Postgres insert on the hot path.
+the outcome, not a Postgres insert on the hot path. A shadow model, when set,
+is called only after the client response is closed.
 """
 
 from __future__ import annotations
@@ -15,17 +16,29 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import socket
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from shared.auth import TeamKey, authenticate
-from shared.breaker import begin_call, latency_p50, quality_ranks, record_outcome, record_ttft, release_probe
+from gateway.shadow import schedule_shadow
+
+from shared.auth import TeamKey, authenticate, snapshot_from_raw, snapshot_redis_key
+from shared.breaker import (
+    begin_call,
+    latency_p50,
+    quality_ranks,
+    read_route_bundle,
+    record_outcome,
+    record_ttft,
+    release_probe,
+)
 from shared.budgets import (
     BudgetUnavailable,
     Hold,
@@ -39,12 +52,14 @@ from shared.budgets import (
 from shared.cache import (
     CacheHit,
     completion_body,
+    has_tools,
     remember_store,
     resolve_cache,
     saw_tool_call,
     sse_chunks,
 )
 from shared.errors import error_response
+from shared.keys import hash_key, parse_bearer
 from shared.prompts import apply_prompt
 from shared.providers import Provider, load_providers
 from shared.redact import redact_messages, redact_text, topic_blocked
@@ -79,6 +94,52 @@ FORWARDED = (
 MAX_RETRIES = 2
 # Two backoffs plus jitter still fit after three full provider timeouts.
 DEADLINE_PAD_S = 2.0
+_NODELAY = [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+_http_clients: dict[int, httpx.AsyncClient] = {}
+PHASES: list[tuple[str, float]] = []
+
+
+def _mark(label: str, started: float) -> None:
+    """Record milliseconds since started when TOMATO_PHASE is set.
+
+    Used by: chat_completions and _send during one overhead diagnosis.
+    Changing this: leaves a slow sample without a phase split. The list stays empty unless
+    the variable is 1, so a normal request does not append.
+    Test: `uv run python -m scripts.load_overhead`.
+    """
+    if os.environ.get("TOMATO_PHASE") == "1":
+        PHASES.append((label, (time.perf_counter() - started) * 1000))
+
+
+def _upstream_client() -> httpx.AsyncClient:
+    """Return the shared provider HTTP client for this event loop.
+
+    Used by: _send. One pool keeps connections to the vendors.
+    Changing this: opens a new TCP connection on every provider call. Fifty concurrent
+    tool streams then spend their time on handshakes. Callers must not close this client.
+    Per-request timeouts are set on the request. Nagle is off so a one-token stream is not
+    held for a delayed ACK.
+    Test: `uv run python -m scripts.load_overhead`.
+    """
+    loop_id = id(asyncio.get_running_loop())
+    client = _http_clients.get(loop_id)
+    if client is not None and not client.is_closed:
+        return client
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=5.0),
+        trust_env=False,
+        transport=httpx.AsyncHTTPTransport(
+            trust_env=False,
+            limits=httpx.Limits(
+                max_connections=100,
+                max_keepalive_connections=100,
+                keepalive_expiry=30.0,
+            ),
+            socket_options=_NODELAY,
+        ),
+    )
+    _http_clients[loop_id] = client
+    return client
 
 
 def _outbound_body(body: dict[str, object], model: str, stream: bool, output_cap: int) -> dict[str, object]:
@@ -319,8 +380,8 @@ class _Attempt:
 
     Used by: _send returns it. _one_provider and _stream_response read it. kind is json, stream,
     client, retry, or model.
-    Changing this: drops a field the next step needs. A stream attempt must keep the httpx client open
-    until the generator finishes.
+    Changing this: drops a field the next step needs. A stream attempt keeps the shared client.
+    The generator closes only the upstream response.
     Test: `uv run pytest tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider`.
     """
     kind: str
@@ -342,34 +403,35 @@ async def _send(
     to retry.
 
     Used by: _one_provider, once per attempt. trust_env is false, so the process proxy is not
-    used.
+    used. The client is the shared pool from _upstream_client.
     Changing this: changes how failures are classified and whether streams stay open. Closing the
-    client before a stream generator runs aborts the response. The vendor key must not
-    be the team key.
+    shared client aborts every later provider call on this process. The vendor key must not
+    be the team key. The timeout is per request because the four providers differ.
     Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
     """
     budget = max(0.05, timeout_s)
     timeout = httpx.Timeout(budget, connect=min(5.0, budget))
     headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
     url = f"{provider.base_url}/chat/completions"
-    client = httpx.AsyncClient(timeout=timeout, trust_env=False)
+    client = _upstream_client()
     started = time.monotonic()
+    t_send = time.perf_counter()
     try:
         response = await client.send(
-            client.build_request("POST", url, headers=headers, json=payload),
+            client.build_request("POST", url, headers=headers, json=payload, timeout=timeout),
             stream=True,
         )
-    except httpx.TimeoutException:
-        await client.aclose()
+        _mark("httpx-send", t_send)
+    except httpx.TimeoutException as exc:
+        _mark(f"send-{exc.__class__.__name__}", t_send)
         return _Attempt(kind="retry", started=started)
-    except httpx.HTTPError:
-        await client.aclose()
+    except httpx.HTTPError as exc:
+        _mark(f"send-{exc.__class__.__name__}", t_send)
         return _Attempt(kind="retry", started=started)
 
     if response.status_code >= 400:
         raw_bytes = await response.aread()
         await response.aclose()
-        await client.aclose()
         raw = raw_bytes.decode("utf-8", errors="replace")
         try:
             data = json.loads(raw)
@@ -384,7 +446,6 @@ async def _send(
     if not stream:
         raw_bytes = await response.aread()
         await response.aclose()
-        await client.aclose()
         try:
             data = json.loads(raw_bytes)
         except json.JSONDecodeError:
@@ -547,7 +608,6 @@ def _stream_response(
     assert attempt.client is not None
     assert attempt.upstream is not None
     response = attempt.upstream
-    client = attempt.client
 
     async def generate() -> AsyncIterator[bytes]:
         """Yield the provider SSE lines, remember usage, and in finally record ok or fail, the
@@ -558,6 +618,7 @@ def _stream_response(
         Changing this: changes what the client receives after a mid-stream drop and what the breaker
         stores. A failure yields _sse_error and records fail. A clean finish records ok and
         the latency sample. Skipping the enqueue drops the trace for a finished stream.
+        Closing the shared HTTP client here drops every later provider call on this process.
         Test: `uv run pytest tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage tests/test_routing.py::test_a_dropped_stream_does_not_call_the_next_provider`.
         """
         request_id = ""
@@ -614,12 +675,16 @@ def _stream_response(
             remember_store(draft, output_text, toolish)
             await emit_trace(draft)
             await response.aclose()
-            await client.aclose()
 
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    if os.environ.get("TOMATO_LOAD_TEST") == "1":
+        mock_time = response.headers.get("x-mock-handler-ms")
+        if mock_time is not None:
+            headers["X-Mock-Handler-Ms"] = mock_time
     return StreamingResponse(
         generate(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers=headers,
     )
 
 
@@ -993,8 +1058,45 @@ async def _replay_hit(
     )
 
 
+async def _route_bundle(
+    header: str | None,
+    names: list[str],
+) -> tuple[dict[str, object] | None, dict[str, float], dict[str, float], dict[str, str]] | None:
+    """Load the snapshot, latency, quality, and breaker states in one Redis round trip.
+
+    Used by: chat_completions, before authenticate. A missing bearer returns None without
+    calling Redis. A Redis error returns None so the caller uses the separate reads.
+    Changing this: makes auth and routing each open their own round trip again. The reserve
+    script stays separate, because it needs the team id inside the snapshot. Do not log the key.
+    Test: `uv run pytest tests/test_routing.py tests/test_gateway_contract.py`.
+    """
+    token = parse_bearer(header)
+    if token is None:
+        return None
+    try:
+        raw, latency, quality, states = await read_route_bundle(snapshot_redis_key(hash_key(token)), names)
+        return snapshot_from_raw(raw), latency, quality, states
+    except Exception as exc:
+        log.warning("route bundle failed (%s)", exc.__class__.__name__)
+        return None
+
+
+async def _provider_gate(name: str, states: dict[str, str] | None) -> str:
+    """Return call, probe, or skip. A closed breaker was already read in the route bundle.
+
+    Used by: chat_completions, before _one_provider. Chaos does not call this.
+    Changing this: calls begin_call when the bundled state is already closed, or skips the
+    probe script while the breaker is open. An open or half-open state still runs begin_call.
+    A missing bundle always runs begin_call. The closed path does not take the probe lock.
+    Test: `uv run pytest tests/test_routing.py::test_a_failed_probe_doubles_the_open_window tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
+    """
+    if states is not None and states.get(name, "") in {"", "closed"}:
+        return "call"
+    return await begin_call(name)
+
+
 @router.post("/v1/chat/completions", response_model=None)
-async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
+async def chat_completions(request: Request, background: BackgroundTasks) -> JSONResponse | StreamingResponse:
     """Handle POST /v1/chat/completions: authenticate, validate, order providers, and walk
     them until one responds. The route uses response_model=None because the result is
     either JSON or a stream. RPM and budget are checked before any provider call.
@@ -1002,6 +1104,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     rendered into the system message, then message text is redacted, then a blocked topic
     returns 400 policy_violation. An eligible cache lookup runs before the provider. A hit
     replays the stored completion and does not call a vendor. A JSON schema is repaired once.
+    A shadow model is queued after a successful response and is not part of that response.
 
     Used by: the gateway app, through the router included from gateway.app. Caddy sends /v1/* to
     this process.
@@ -1011,9 +1114,22 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     and does not call a provider. All providers unconfigured and none failed is 503
     provider_not_configured. Any skip, retry exhaustion, or open breaker makes the final
     503 providers_unavailable. The trace stores redacted messages. The trace insert stays off this path.
-    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py tests/test_cache.py tests/test_judge.py`.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py tests/test_cache.py tests/test_judge.py tests/test_shadow.py`.
     """
-    team, auth_error = await authenticate(request.headers.get("authorization"))
+    phase_t0 = time.perf_counter()
+    header = request.headers.get("authorization")
+    providers = load_providers()
+    names = [provider.name for provider in providers]
+    bundle = await _route_bundle(header, names)
+    if bundle is None:
+        team, auth_error = await authenticate(header)
+        latency = None
+        quality = None
+        breaker_states = None
+    else:
+        snapshot, latency, quality, breaker_states = bundle
+        team, auth_error = await authenticate(header, snapshot, from_cache=True)
+    _mark("auth", phase_t0)
     if auth_error == "missing_api_key":
         return error_response(401, "Missing API key", "invalid_request_error", "missing_api_key")
     if auth_error is not None or team is None:
@@ -1055,20 +1171,25 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             "policy_violation",
             "policy_violation",
         )
-    providers = load_providers()
-    names = [provider.name for provider in providers]
     chaos = chaos_target(request.headers.get("x-tomato-chaos"), set(names))
     draft.breaker_bypassed = chaos is not None
-    latency = await latency_p50(names)
-    quality = await quality_ranks()
+    if latency is None:
+        latency = await latency_p50(names)
+    if quality is None:
+        quality = await quality_ranks()
     order = pin_primary(order_providers(providers, team.policy, latency, quality), requested)
     timeout_s = max(provider.timeout_s for provider in providers) if providers else 60.0
     deadline_s = request_deadline_s(timeout_s, MAX_RETRIES, DEADLINE_PAD_S)
     deadline = time.monotonic() + deadline_s
     candidates = [provider for provider in order if provider.api_key and provider.name != chaos]
-    plan, hit = await asyncio.to_thread(resolve_cache, body, team, requested)
+    if has_tools(body):
+        plan, hit = None, None
+    else:
+        plan, hit = await asyncio.to_thread(resolve_cache, body, team, requested)
     if hit is not None:
-        return await _replay_hit(hit, team, body, requested, stream, draft, deadline_s)
+        replayed = await _replay_hit(hit, team, body, requested, stream, draft, deadline_s)
+        schedule_shadow(background, team, body, draft.request_id, replayed)
+        return replayed
     draft.cache_plan = plan
     hold: Hold | None = None
     cap = 512
@@ -1097,6 +1218,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             return error_response(429, "Team budget exceeded", "budget_exceeded", "budget_exceeded")
         hold = decision.hold
         cap = hold.output_cap
+        _mark("reserve", phase_t0)
     saw_unconfigured = False
     saw_failure = False
     skipped: list[str] = []
@@ -1109,7 +1231,8 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         if not provider.api_key:
             saw_unconfigured = True
             continue
-        gate = await begin_call(provider.name)
+        gate = await _provider_gate(provider.name, breaker_states)
+        _mark("breaker", phase_t0)
         if gate == "skip":
             log.info("breaker skip provider=%s team=%s", provider.name, team.team_id)
             saw_failure = True
@@ -1133,6 +1256,8 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
                 draft.fallback_from = skipped[0]
             if not isinstance(outcome, StreamingResponse):
                 await emit_trace(draft)
+            schedule_shadow(background, team, body, draft.request_id, outcome)
+            _mark("returned", phase_t0)
             return outcome
         saw_failure = True
         skipped.append(provider.name)

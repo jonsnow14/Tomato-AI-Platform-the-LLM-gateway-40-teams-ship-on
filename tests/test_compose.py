@@ -53,6 +53,23 @@ def test_caddy_routes_healthz_to_gateway() -> None:
     assert "CONTROL_HOST" in text
 
 
+def test_loadtest_profile_is_not_a_public_listener() -> None:
+    """Assert the loadtest mock is a profile service with no restart line and no ports.
+
+    Used by: pytest. Production code does not call it.
+    Changing this: lets the mock publish a host port or become a seventh always-on service.
+    The six restart lines stay on postgres, redis, gateway, control, worker, and caddy.
+    Test: `uv run pytest tests/test_compose.py::test_loadtest_profile_is_not_a_public_listener`.
+    """
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    start = text.index("  mock:\n")
+    block = text[start : text.index("  caddy:\n")]
+    assert 'profiles: ["loadtest"]' in block
+    assert "restart:" not in block
+    assert "ports:" not in block
+    assert '"8091"' in block
+
+
 def test_env_example_lists_required_names() -> None:
     """Assert .env.example names the four vendor keys, USD_INR, DATABASE_URL, REDIS_URL,
     TOMATO_EVAL_HOOKS, and PUBLIC_ORIGIN.

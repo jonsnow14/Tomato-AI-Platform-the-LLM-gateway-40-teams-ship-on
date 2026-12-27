@@ -104,6 +104,16 @@ services:
       redis:
         condition: service_healthy
 
+  mock:
+    profiles: ["loadtest"]
+    build: .
+    init: true
+    command: ["python", "-m", "scripts.load_mock"]
+    environment:
+      MOCK_PORT: "8091"
+    expose:
+      - "8091"
+
   caddy:
     image: caddy:2
     restart: unless-stopped

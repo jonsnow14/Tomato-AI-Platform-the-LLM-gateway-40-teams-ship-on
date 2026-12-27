@@ -7,11 +7,12 @@ other 4xx responses do not call this. A half-open probe is one SET NX.
 from __future__ import annotations
 
 import logging
-import os
 import time
 import uuid
 
 from redis.asyncio import Redis
+
+from shared.redis_client import command_client
 
 log = logging.getLogger("gateway.breaker")
 
@@ -130,16 +131,14 @@ def now_ms() -> int:
 
 
 def _client() -> Redis:
-    """Open a Redis client from REDIS_URL with decoded responses and a 2 second connect
-    timeout.
+    """Return the shared Redis client for this event loop.
 
-    Used by: every breaker function that talks to Redis. Each call opens and closes its own
-    client.
-    Changing this: breaks the shared breaker, the latency lists, and the quality read. decode_responses
-    must stay on, because the Lua results are compared to strings.
+    Used by: every breaker function that talks to Redis. Auth and budget use the same pool.
+    Changing this: opens a connection per breaker read. decode_responses must stay on,
+    because the Lua results are compared to strings. Callers must not close the client.
     Test: `uv run pytest tests/test_routing.py`.
     """
-    return Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
+    return command_client()
 
 
 def breaker_key(provider: str) -> str:
@@ -193,8 +192,6 @@ async def begin_call(provider: str) -> str:
     except Exception as exc:
         log.warning("breaker read failed provider=%s (%s)", provider, exc.__class__.__name__)
         return "call"
-    finally:
-        await client.aclose()
     if result in {"call", "probe", "skip"}:
         return str(result)
     return "call"
@@ -232,8 +229,6 @@ async def record_outcome(provider: str, kind: str) -> None:
     except Exception as exc:
         log.warning("breaker record failed provider=%s (%s)", provider, exc.__class__.__name__)
         return
-    finally:
-        await client.aclose()
     if result == "opened":
         log.info("breaker open provider=%s", provider)
     elif result == "closed":
@@ -262,8 +257,85 @@ async def release_probe(provider: str) -> None:
         )
     except Exception as exc:
         log.warning("breaker release failed provider=%s (%s)", provider, exc.__class__.__name__)
-    finally:
-        await client.aclose()
+
+
+def _lower_median(samples: object) -> float | None:
+    """Return the lower median of one provider's latency samples, or None when none parse.
+
+    Used by: latency_p50 and read_route_bundle. Non-numeric samples are skipped.
+    Changing this: changes the fastest order. The lower median matches the routing tests.
+    An empty list is None, which leaves that provider on the cold-start seed.
+    Test: `uv run pytest tests/test_routing.py::test_cheapest_and_measured_fastest_pick_that_providers_default`.
+    """
+    if not isinstance(samples, list):
+        return None
+    values: list[float] = []
+    for sample in samples:
+        try:
+            values.append(float(sample))
+        except (TypeError, ValueError):
+            continue
+    if not values:
+        return None
+    values.sort()
+    return values[(len(values) - 1) // 2]
+
+
+def _ranks(raw: object) -> dict[str, float]:
+    """Return provider name to score from a quality:rank hash. Bad values are skipped.
+
+    Used by: quality_ranks and read_route_bundle.
+    Changing this: changes the best_quality order once an eval run has written scores.
+    A non-dict is an empty map, which keeps the xAI seed.
+    Test: `uv run pytest tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies`.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    ranks: dict[str, float] = {}
+    for name, score in raw.items():
+        try:
+            ranks[str(name)] = float(score)
+        except (TypeError, ValueError):
+            continue
+    return ranks
+
+
+async def read_route_bundle(
+    snapshot_key: str,
+    names: list[str],
+) -> tuple[str | None, dict[str, float], dict[str, float], dict[str, str]]:
+    """Read the auth snapshot, latency samples, quality ranks, and breaker states in one
+    Redis round trip.
+
+    Used by: gateway.chat._route_bundle. The reserve script is not in this pipeline, because
+    it needs the team id from the snapshot. begin_call is also separate when the state is open.
+    Changing this: splits those reads into one connection each. A Redis error propagates so the
+    caller can fall back to the separate functions. A missing snapshot is None, not an error.
+    A missing breaker hash is an empty state, which means closed.
+    Test: `uv run pytest tests/test_routing.py tests/test_gateway_contract.py`.
+    """
+    client = _client()
+    pipe = client.pipeline(transaction=False)
+    pipe.get(snapshot_key)
+    for name in names:
+        pipe.lrange(f"latency:{name}", 0, 31)
+    pipe.hgetall("quality:rank")
+    for name in names:
+        pipe.hget(breaker_key(name), "state")
+    rows = await pipe.execute()
+    raw = rows[0]
+    snapshot = raw if isinstance(raw, str) else None
+    latency: dict[str, float] = {}
+    for name, samples in zip(names, rows[1 : 1 + len(names)], strict=True):
+        median = _lower_median(samples)
+        if median is not None:
+            latency[name] = median
+    quality = _ranks(rows[1 + len(names)])
+    states: dict[str, str] = {}
+    offset = 2 + len(names)
+    for name, state in zip(names, rows[offset:], strict=True):
+        states[name] = "" if state is None else str(state)
+    return snapshot, latency, quality, states
 
 
 async def latency_p50(names: list[str]) -> dict[str, float]:
@@ -280,27 +352,18 @@ async def latency_p50(names: list[str]) -> dict[str, float]:
         return {}
     client = _client()
     try:
-        pipe = client.pipeline()
+        pipe = client.pipeline(transaction=False)
         for name in names:
             pipe.lrange(f"latency:{name}", 0, 31)
         rows = await pipe.execute()
     except Exception as exc:
         log.warning("latency read failed (%s)", exc.__class__.__name__)
         return {}
-    finally:
-        await client.aclose()
     found: dict[str, float] = {}
     for name, samples in zip(names, rows, strict=True):
-        values: list[float] = []
-        for sample in samples or []:
-            try:
-                values.append(float(sample))
-            except (TypeError, ValueError):
-                continue
-        if not values:
-            continue
-        values.sort()
-        found[name] = values[(len(values) - 1) // 2]
+        median = _lower_median(samples)
+        if median is not None:
+            found[name] = median
     return found
 
 
@@ -319,12 +382,12 @@ async def record_ttft(provider: str, ttft_ms: int) -> None:
     client = _client()
     try:
         key = f"latency:{provider}"
-        await client.lpush(key, str(ttft_ms))
-        await client.ltrim(key, 0, 31)
+        pipe = client.pipeline(transaction=False)
+        pipe.lpush(key, str(ttft_ms))
+        pipe.ltrim(key, 0, 31)
+        await pipe.execute()
     except Exception as exc:
         log.warning("latency record failed provider=%s (%s)", provider, exc.__class__.__name__)
-    finally:
-        await client.aclose()
 
 
 async def quality_ranks() -> dict[str, float]:
@@ -343,12 +406,4 @@ async def quality_ranks() -> dict[str, float]:
     except Exception as exc:
         log.warning("quality rank read failed (%s)", exc.__class__.__name__)
         return {}
-    finally:
-        await client.aclose()
-    ranks: dict[str, float] = {}
-    for name, score in raw.items():
-        try:
-            ranks[str(name)] = float(score)
-        except (TypeError, ValueError):
-            continue
-    return ranks
+    return _ranks(raw)

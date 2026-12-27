@@ -35,3 +35,9 @@ redis-data/
 .vscode/
 *.swp
 .DS_Store
+
+# Local study notes. Keep this file off the remote.
+docs/code-walk-build-day-25th-dec.md
+
+# Vercel project link and build output
+.vercel/

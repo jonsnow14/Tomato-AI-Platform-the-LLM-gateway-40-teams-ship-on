@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 
-from redis.asyncio import Redis
+from shared.redis_client import command_client
 
 USAGE_TTL_SECONDS = 24 * 60 * 60
 
@@ -56,11 +56,7 @@ async def store_usage(
     if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int):
         payload["prompt_tokens"] = prompt_tokens
         payload["completion_tokens"] = completion_tokens
-    client = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
-    try:
-        await client.set(usage_redis_key(request_id), json.dumps(payload), ex=USAGE_TTL_SECONDS)
-    finally:
-        await client.aclose()
+    await command_client().set(usage_redis_key(request_id), json.dumps(payload), ex=USAGE_TTL_SECONDS)
 
 
 async def read_usage(request_id: str) -> dict[str, object] | None:
@@ -74,11 +70,7 @@ async def read_usage(request_id: str) -> dict[str, object] | None:
     TTL is 86400 seconds, set by store_usage.
     Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage`.
     """
-    client = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
-    try:
-        raw = await client.get(usage_redis_key(request_id))
-    finally:
-        await client.aclose()
+    raw = await command_client().get(usage_redis_key(request_id))
     if not raw:
         return None
     loaded = json.loads(raw)

@@ -18,6 +18,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 from redis.asyncio import Redis
 
 from shared.auth import TeamKey
+from shared.redis_client import command_client
 from shared.providers import ModelSpec, Provider
 from shared.routing import model_for, rupees_per_1k, usd_inr
 
@@ -406,13 +407,14 @@ def window_key(team_id: str) -> str:
 
 
 def _client() -> Redis:
-    """Open a Redis client from REDIS_URL with decoded responses and a 2 second connect timeout.
+    """Return the shared Redis client for this event loop.
 
-    Used by: reserve, reconcile, and release_hold. Each call opens and closes its own client.
-    Changing this: breaks the budget scripts. decode_responses must stay on so Lua results are strings.
+    Used by: reserve, reconcile, and release_hold. The pool is also used for auth.
+    Changing this: opens a connection per reserve. decode_responses must stay on so Lua
+    results are strings. Callers must not close the client after one script.
     Test: `uv run pytest tests/test_budgets.py`.
     """
-    return Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
+    return command_client()
 
 
 def _flag(value: object) -> int:
@@ -487,8 +489,6 @@ async def reserve(
     except Exception as exc:
         log.warning("budget reserve failed team=%s (%s)", team.team_id, exc.__class__.__name__)
         raise BudgetUnavailable from exc
-    finally:
-        await client.aclose()
     if not isinstance(result, (list, tuple)) or len(result) < 2:
         raise BudgetUnavailable
     kind = str(result[0])
@@ -583,8 +583,6 @@ async def reconcile(hold: Hold, debit_milli: int, debit_tokens: int) -> None:
     except Exception as exc:
         log.warning("budget reconcile failed team=%s (%s)", hold.team_id, exc.__class__.__name__)
         raise BudgetUnavailable from exc
-    finally:
-        await client.aclose()
 
 
 async def release_hold(hold: Hold) -> None:
@@ -607,8 +605,6 @@ async def release_hold(hold: Hold) -> None:
     except Exception as exc:
         log.warning("budget release failed team=%s (%s)", hold.team_id, exc.__class__.__name__)
         raise BudgetUnavailable from exc
-    finally:
-        await client.aclose()
 
 
 def usage_charge(

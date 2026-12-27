@@ -213,6 +213,43 @@ def _insert_one(conn: psycopg.Connection[Any], event: dict[str, object]) -> bool
     return True
 
 
+def _insert_shadow(conn: psycopg.Connection[Any], event: dict[str, object]) -> bool:
+    """Insert one shadow comparison. A duplicate request id is a no-op.
+
+    Used by: insert_events when the event kind is shadow. The primary trace is a different row.
+    Changing this: writes the shadow text into traces, or drops the length, latency, or rupee cost.
+    The client response does not read this table.
+    Test: `uv run pytest tests/test_shadow.py::test_shadow_copy_is_absent_from_the_client_body`.
+    """
+    request_id = _uuid(event.get("request_id"))
+    team_id = _uuid(event.get("team_id"))
+    model = event.get("shadow_model")
+    provider = event.get("provider")
+    if request_id is None or team_id is None or not isinstance(model, str) or not model:
+        return False
+    if not isinstance(provider, str) or not provider:
+        return False
+    conn.execute(
+        """
+        INSERT INTO shadow_comparisons (
+            request_id, team_id, provider, shadow_model, output_length, latency_ms, inr
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (request_id) DO NOTHING
+        """,
+        (
+            request_id,
+            team_id,
+            provider,
+            model,
+            max(0, _whole(event.get("output_length"))),
+            max(0, _whole(event.get("latency_ms"))),
+            str(event.get("inr") or "0"),
+        ),
+    )
+    return True
+
+
 def insert_events(batch: list[tuple[str, dict[str, str]]]) -> list[str]:
     """Insert a batch and return the stream ids to acknowledge.
 
@@ -241,7 +278,10 @@ def insert_events(batch: list[tuple[str, dict[str, str]]]) -> list[str]:
             for stream_id, event in rows:
                 try:
                     with conn.transaction():
-                        if not _insert_one(conn, event):
+                        if event.get("kind") == "shadow":
+                            if not _insert_shadow(conn, event):
+                                log.warning("shadow row skipped")
+                        elif not _insert_one(conn, event):
                             log.warning("trace row skipped (bad id)")
                         else:
                             try:
