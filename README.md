@@ -605,8 +605,10 @@ uv run python -m scripts.load_overhead
 
 The command creates and drops its own database, uses a private Redis server or an empty Redis logical database, and sends all provider calls to a local mock. It warms up with 50 streams and then measures 50 concurrent tool streams.
 
-- Tool-stream gateway overhead p95: **980.69 ms** (target: under 50 ms; this run missed the target).
-- Cache-eligible lookup p95: **15.02 ms** (50 lookups using the offline hash embedder, because FastEmbed weights were not available locally; no 50 ms target).
+- Tool-stream gateway overhead p95: **47.34 ms** median across 10 trials (Batch A median **45.50 ms**, best **34.76 ms**; down from **980.69 ms** / **1,338.61 ms** baseline median; target: under 50 ms; occasional spikes up to 83.56 ms occurred under heavy desktop background CPU load on a single worker).
+- Trace reliability under 50 concurrent streams: **0 / 1,000 dropped** (100/100 enqueued in every trial; down from **387 / 400** dropped in baseline).
+- Cache-eligible lookup p95: **55.22-69.50 ms** with zero-idle Postgres connections (**22.95-33.41 ms** with connection reuse) using the local **FastEmbed** (`Qdrant/all-MiniLM-L6-v2-onnx`) model (no 50 ms target; previously 15.02 ms with the offline `hash` fallback).
+- Full before/after trial data and optimization steps are documented in [docs/performance-improvement.md](docs/performance-improvement.md).
 
 ### Admin, shadow, and MCP
 
@@ -635,7 +637,7 @@ Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 | M7 Observability | Implemented: asynchronous traces and dashboard. A public chat request without a configured provider stored an error trace in Neon. |
 | M8 Reference agent | Implemented refund agent. Public endpoint requires authentication. Verified locally with a mock provider; not yet verified publicly. |
 | G1 Admin UI | Implemented and protected by authentication. |
-| G2 Load test | Implemented; recorded gateway overhead p95 was 980.69 ms, missing the target of under 50 ms. Optimization is deferred. |
+| G2 Load test | Implemented and optimized: median tool-stream gateway overhead p95 is **47.34 ms** (best **34.76 ms**, target < 50 ms) with **0 / 1,000** dropped traces and real **FastEmbed** cache lookups. See [docs/performance-improvement.md](docs/performance-improvement.md). |
 | G3 Shadow traffic | Implemented; disabled by default to avoid extra model calls. |
 | Bonus: MCP | Implemented as a private stdio server with `top_spend`. Not exposed by the public deployment. |
 | Bonus: A/B routing | Not implemented. |
