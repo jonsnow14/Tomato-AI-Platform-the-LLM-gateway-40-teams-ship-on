@@ -315,6 +315,8 @@ async def consume_available(block_ms: int = 1) -> int:
         ack_ids = await asyncio.to_thread(insert_events, batch)
         if ack_ids:
             await client.xack(stream_name(), GROUP, *ack_ids)
+            if os.environ.get("TOMATO_RENDER") == "1":
+                await client.xdel(stream_name(), *ack_ids)
         return len(ack_ids)
     finally:
         await client.aclose()

@@ -2,13 +2,20 @@
 
 name: tomato
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
+    logging: *default-logging
     restart: unless-stopped
     environment:
       POSTGRES_USER: tomato
-      POSTGRES_PASSWORD: tomato
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato}
       POSTGRES_DB: tomato
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -21,7 +28,11 @@ services:
 
   redis:
     image: redis:7-alpine
+    logging: *default-logging
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--dir", "/data"]
+    volumes:
+      - redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -30,15 +41,18 @@ services:
 
   gateway:
     build: .
+    logging: *default-logging
     init: true
     restart: unless-stopped
     command: ["python", "-m", "gateway"]
     environment:
-      DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
+      DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
       USD_INR: ${USD_INR:-84}
       TOMATO_EVAL_HOOKS: ${TOMATO_EVAL_HOOKS:-0}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost}
+      TOMATO_JUDGE_TOKEN: ${TOMATO_JUDGE_TOKEN:-}
+      TOMATO_JUDGE_MOCK_URL: http://judge-mock:8092/v1
       XAI_API_KEY: ${XAI_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
@@ -65,15 +79,22 @@ services:
 
   control:
     build: .
+    logging: *default-logging
     init: true
     restart: unless-stopped
     command: ["python", "-m", "control"]
     environment:
-      DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
+      DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
       USD_INR: ${USD_INR:-84}
       TOMATO_EVAL_HOOKS: ${TOMATO_EVAL_HOOKS:-0}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost}
+      TOMATO_ADMIN_TOKEN: ${TOMATO_ADMIN_TOKEN:-}
+      TOMATO_JUDGE_TOKEN: ${TOMATO_JUDGE_TOKEN:-}
+      TOMATO_REQUIRE_ADMIN: ${TOMATO_REQUIRE_ADMIN:-0}
+      VM_PUBLIC_IP: ${VM_PUBLIC_IP:-}
+      TOMATO_TEAM_CREATE_PER_MINUTE: ${TOMATO_TEAM_CREATE_PER_MINUTE:-20}
+      TOMATO_TEAM_CREATE_PER_DAY: ${TOMATO_TEAM_CREATE_PER_DAY:-200}
     depends_on:
       postgres:
         condition: service_healthy
@@ -92,11 +113,12 @@ services:
 
   worker:
     build: .
+    logging: *default-logging
     init: true
     restart: unless-stopped
     command: ["python", "-m", "worker"]
     environment:
-      DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
+      DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
     depends_on:
       postgres:
@@ -104,9 +126,56 @@ services:
       redis:
         condition: service_healthy
 
+  eval-runner:
+    build: .
+    logging: *default-logging
+    init: true
+    restart: unless-stopped
+    command: ["python", "-m", "eval_runner"]
+    environment:
+      DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
+      REDIS_URL: redis://redis:6379/0
+      GATEWAY_URL: http://gateway:8080
+      TOMATO_JUDGE_TOKEN: ${TOMATO_JUDGE_TOKEN:-}
+    depends_on:
+      gateway:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  agent:
+    build: .
+    logging: *default-logging
+    init: true
+    restart: unless-stopped
+    command: ["python", "-m", "agent"]
+    environment:
+      DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
+      REDIS_URL: redis://redis:6379/0
+      GATEWAY_URL: http://gateway:8080
+    depends_on:
+      gateway:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  judge-mock:
+    build: .
+    logging: *default-logging
+    init: true
+    restart: unless-stopped
+    command: ["python", "-m", "scripts.judge_mock"]
+    expose:
+      - "8092"
+
   mock:
     profiles: ["loadtest"]
     build: .
+    logging: *default-logging
     init: true
     command: ["python", "-m", "scripts.load_mock"]
     environment:
@@ -116,6 +185,7 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine
+    logging: *default-logging
     restart: unless-stopped
     command: ["/bin/sh", "/etc/caddy/caddy-start.sh"]
     ports:
@@ -127,6 +197,7 @@ services:
       CONTROL_HOST: control
       CONTROL_PORT: "8081"
       VM_PUBLIC_IP: ${VM_PUBLIC_IP:-}
+      TOMATO_ADMIN_TOKEN: ${TOMATO_ADMIN_TOKEN:-}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
@@ -142,5 +213,6 @@ services:
 
 volumes:
   pgdata:
+  redisdata:
   caddy-data:
   caddy-config:

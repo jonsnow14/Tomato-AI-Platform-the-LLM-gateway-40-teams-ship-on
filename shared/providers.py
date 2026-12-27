@@ -7,6 +7,8 @@ rupees per 1K. Speech, image, and embedding ids are left out.
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
+from dataclasses import replace
 from dataclasses import dataclass
 
 @dataclass(frozen=True)
@@ -95,7 +97,21 @@ def _spec(
     )
 
 
+judge_mode: ContextVar[bool] = ContextVar("judge_mode", default=False)
+
+
 def load_providers() -> tuple[Provider, ...]:
+    """Return live providers, or the private mock for an authenticated verification request."""
+    providers = _load_providers()
+    if judge_mode.get():
+        mock = os.environ.get("TOMATO_JUDGE_MOCK_URL", "").strip()
+        if not mock:
+            raise RuntimeError("TOMATO_JUDGE_MOCK_URL is required for verification mode")
+        return tuple(replace(p, base_url=mock, api_key="judge-mock") for p in providers)
+    return providers
+
+
+def _load_providers() -> tuple[Provider, ...]:
     """Read the xAI, Groq, Sarvam, and OpenAI catalogs from the environment. Prices are per
     1M tokens in the vendor currency.
 

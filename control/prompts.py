@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 import psycopg
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Json
@@ -292,7 +292,7 @@ def _insert_dataset(body: DatasetIn) -> dict[str, object]:
     return {"id": str(dataset_id), "name": body.name, "cases": len(body.cases)}
 
 
-def _insert_run(body: RunIn) -> tuple[str, str]:
+def _insert_run(body: RunIn, judge_mock: bool = False) -> tuple[str, str]:
     """Insert a pending eval run. Return (ok, id), (dataset, ""), or (prompt, "").
 
     Used by: create_run, through asyncio.to_thread.
@@ -324,9 +324,10 @@ def _insert_run(body: RunIn) -> tuple[str, str]:
             conn.execute(
                 """
                 INSERT INTO eval_runs (
-                    id, dataset_id, prompt_name, version_a, version_b, model_a, model_b, status
+                    id, dataset_id, prompt_name, version_a, version_b, model_a, model_b, status,
+                    judge_mock
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending')
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending', %s)
                 """,
                 (
                     run_id,
@@ -336,6 +337,7 @@ def _insert_run(body: RunIn) -> tuple[str, str]:
                     body.version_b,
                     body.model_a,
                     body.model_b,
+                    judge_mock,
                 ),
             )
     log.info("eval run queued id=%s prompt=%s", run_id, body.prompt)
@@ -537,7 +539,7 @@ async def create_dataset(body: DatasetIn) -> JSONResponse:
 
 
 @router.post("/api/eval/runs")
-async def create_run(body: RunIn) -> JSONResponse:
+async def create_run(body: RunIn, request: Request) -> JSONResponse:
     """Queue a pending comparison. The runner calls the gateway later.
 
     Used by: the control app. A missing dataset or version is 404.
@@ -545,8 +547,14 @@ async def create_run(body: RunIn) -> JSONResponse:
     The runner has its own team.
     Test: `uv run pytest tests/test_prompts.py::test_eval_compares_versions_and_a_second_run_fits`.
     """
+    from shared.security import is_judge
+
+    judge_mock = is_judge(request.headers)
+    if "x-tomato-judge-token" in request.headers and not judge_mock:
+        return error_response(401, "Invalid verification token", "invalid_request_error",
+                              "invalid_judge_token")
     try:
-        kind, run_id = await asyncio.to_thread(_insert_run, body)
+        kind, run_id = await asyncio.to_thread(_insert_run, body, judge_mock)
     except Exception as exc:
         log.warning("eval run create failed (%s)", exc.__class__.__name__)
         return _store_failed("run_store_failed")
@@ -554,6 +562,9 @@ async def create_run(body: RunIn) -> JSONResponse:
         return error_response(404, "Dataset not found", "invalid_request_error", "dataset_not_found")
     if kind != "ok":
         return _not_found("prompt_not_found")
+    from shared.wakeup import notify
+
+    notify("evals")
     return JSONResponse({"id": run_id, "status": "pending"})
 
 

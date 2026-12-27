@@ -61,6 +61,7 @@ _ENV_KEYS = (
     "TRACE_CONSUMER",
     "GATEWAY_URL",
     "PUBLIC_ORIGIN",
+    "TOMATO_ADMIN_TOKEN",
     "XAI_API_KEY",
     "GROQ_API_KEY",
     "SARVAM_API_KEY",
@@ -72,167 +73,9 @@ _ENV_KEYS = (
 )
 
 
-class _Handler(BaseHTTPRequestHandler):
-    """OpenAI-shaped mock. Schema sentinels choose the assistant text. Other calls return pong.
-
-    Used by: the origin fixture. The four vendor base URLs point at this server.
-    Changing this: hides a schema repair or a stream usage chunk from the origin checks.
-    A hang is not scripted here. The hold check points one provider at a silent socket.
-    Test: `uv run pytest tests/test_judge.py`.
-    """
-
-    def do_POST(self) -> None:
-        """Answer one provider POST with SSE, a tool call, or a text completion.
-
-        Used by: BaseHTTPRequestHandler when the mock accepts a POST.
-        Changing this: returns the broken schema JSON to the client, or drops the usage object
-        the stream check compares with the dashboard.
-        Test: `uv run pytest tests/test_judge.py::test_schema_repair_returns_valid_json tests/test_judge.py::test_stream_and_tools`.
-        """
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length) if length else b"{}"
-        body = json.loads(raw)
-        if body.get("stream"):
-            payload = _sse(body)
-            content_type = "text/event-stream"
-        elif body.get("tools"):
-            payload = json.dumps(_tool_response(body)).encode()
-            content_type = "application/json"
-        else:
-            payload = json.dumps(_text_response(body)).encode()
-            content_type = "application/json"
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format: str, *args: object) -> None:
-        """Swallow the stdlib request log.
-
-        Used by: BaseHTTPRequestHandler on each mock request.
-        Changing this: fills pytest output. It does not change the response.
-        Test: `uv run pytest tests/test_judge.py`.
-        """
-        return
+from scripts.judge_mock import _Handler, _answer, _joined, _sse, _text_response, _tool_response
 
 
-def _joined(body: dict[str, object]) -> str:
-    """Join message content strings so the mock can see the repair note.
-
-    Used by: _answer. Tool-call argument strings are not included.
-    Changing this: misses the repair note, so the mock keeps returning broken JSON.
-    Test: `uv run pytest tests/test_judge.py::test_schema_repair_returns_valid_json`.
-    """
-    parts: list[str] = []
-    messages = body.get("messages")
-    if not isinstance(messages, list):
-        return ""
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            parts.append(content)
-    return "\n".join(parts)
-
-
-def _answer(body: dict[str, object]) -> str:
-    """Pick the assistant text. STILL_BAD stays invalid. A repair note returns valid JSON.
-
-    Used by: _text_response. SCHEMA_BAD without the repair note returns the broken text.
-    Changing this: makes the repair check pass without a second provider call.
-    Test: `uv run pytest tests/test_judge.py::test_schema_repair_returns_valid_json tests/test_judge.py::test_a_failed_schema_repair_adds_an_error`.
-    """
-    text = _joined(body)
-    if "STILL_BAD" in text:
-        return "not-json"
-    if "did not match" in text:
-        return '{"decision":"ok"}'
-    if "SCHEMA_BAD" in text:
-        return "not-json"
-    return "pong"
-
-
-def _text_response(body: dict[str, object]) -> dict[str, object]:
-    """Build a non-stream completion. The model field echoes the outbound model id.
-
-    Used by: _Handler.do_POST when the body is not a stream and has no tools.
-    Changing this: hides the outbound model id from the chaos check, or drops usage.
-    Test: `uv run pytest tests/test_judge.py::test_chaos_for_each_provider_and_a_pinned_model`.
-    """
-    return {
-        "id": "chatcmpl-judge",
-        "object": "chat.completion",
-        "model": body.get("model"),
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": _answer(body)},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": USAGE,
-    }
-
-
-def _tool_response(body: dict[str, object]) -> dict[str, object]:
-    """Build a non-stream tool call named get_weather.
-
-    Used by: _Handler.do_POST when the body has tools and is not a stream.
-    Changing this: drops the tool call the stream-and-tools check reads.
-    Test: `uv run pytest tests/test_judge.py::test_stream_and_tools`.
-    """
-    return {
-        "id": "chatcmpl-tool",
-        "object": "chat.completion",
-        "model": body.get("model"),
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "get_weather", "arguments": "{\"city\":\"Mumbai\"}"},
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": USAGE,
-    }
-
-
-def _sse(body: dict[str, object]) -> bytes:
-    """Build a short SSE body whose last chunk carries USAGE and then data: [DONE].
-
-    Used by: _Handler.do_POST when the outbound body sets stream.
-    Changing this: removes the usage chunk the stream check compares with the dashboard.
-    Test: `uv run pytest tests/test_judge.py::test_stream_and_tools tests/test_judge.py::test_streaming_usage_matches_the_provider`.
-    """
-    request_id = "chatcmpl-stream"
-    model = body.get("model")
-    delta = {
-        "id": request_id,
-        "model": model,
-        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "pong"}}],
-    }
-    final = {
-        "id": request_id,
-        "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        "usage": USAGE,
-    }
-    return (
-        f"data: {json.dumps(delta)}\n\n".encode()
-        + f"data: {json.dumps(final)}\n\n".encode()
-        + b"data: [DONE]\n\n"
-    )
 
 
 def _with_database(url: str, name: str) -> str:
@@ -400,6 +243,36 @@ async def origin_app(scope: dict[str, object], receive: object, send: object) ->
     await send({"type": "http.response.body", "body": b"not found"})  # type: ignore[operator]
 
 
+class _JudgeHTTP:
+    """Attach verification credentials to requests made by the judge checks."""
+
+    def __getattr__(self, name: str):
+        method = getattr(httpx, name)
+        if name not in {"get", "post", "put", "patch", "delete"}:
+            return method
+
+        def call(*args, **kwargs):
+            headers = dict(kwargs.pop("headers", None) or {})
+            admin = os.environ.get("TOMATO_ADMIN_TOKEN", "")
+            judge = os.environ.get("TOMATO_JUDGE_TOKEN", "")
+            if judge:
+                headers.setdefault("X-Tomato-Judge-Token", judge)
+            if admin:
+                headers.setdefault("X-Tomato-Admin-Token", admin)
+            kwargs["headers"] = headers
+            return method(*args, **kwargs)
+
+        return call
+
+
+judge_http = _JudgeHTTP()
+
+
+def _remote() -> bool:
+    configured = os.environ.get("PUBLIC_ORIGIN", "").strip()
+    return bool(configured and not _loopback(configured))
+
+
 def _dashboard(origin: str) -> dict[str, object]:
     """Load the dashboard JSON embedded in GET /dashboard on the origin.
 
@@ -407,7 +280,7 @@ def _dashboard(origin: str) -> dict[str, object]:
     Changing this: reads Postgres from the test process, or ignores the messages field.
     Test: `uv run pytest tests/test_judge.py::test_pii_is_absent_from_the_recorded_body`.
     """
-    response = httpx.get(origin + "/dashboard", timeout=30)
+    response = judge_http.get(origin + "/dashboard", timeout=30)
     assert response.status_code == 200, response.text
     marker = 'id="dashboard-data">'
     start = response.text.index(marker) + len(marker)
@@ -462,7 +335,7 @@ def _team(origin: str, payload: dict[str, object] | None = None) -> str:
     Changing this: builds a team in process and skips POST /api/eval/team on the origin.
     Test: `uv run pytest tests/test_judge.py::test_chat_and_eval_team_share_one_origin`.
     """
-    response = httpx.post(origin + "/api/eval/team", json=payload or {}, timeout=30)
+    response = judge_http.post(origin + "/api/eval/team", json=payload or {}, timeout=30)
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body) == {"api_key"}
@@ -487,7 +360,7 @@ def _post(
     headers = {"Authorization": f"Bearer {key}"}
     if extra:
         headers.update(extra)
-    return httpx.post(origin + "/v1/chat/completions", json=body, headers=headers, timeout=timeout)
+    return judge_http.post(origin + "/v1/chat/completions", json=body, headers=headers, timeout=timeout)
 
 
 def _content_from_sse(raw: str) -> str:
@@ -575,6 +448,7 @@ def origin() -> Iterator[str]:
     stream = "traces-judge-" + uuid.uuid4().hex
     os.environ["DATABASE_URL"] = database_url
     os.environ["TOMATO_EVAL_HOOKS"] = "1"
+    os.environ["TOMATO_ADMIN_TOKEN"] = "local-judge-admin-token"
     os.environ["USD_INR"] = "84"
     os.environ["PROVIDER_TIMEOUT_S"] = "60"
     os.environ["CACHE_EMBED"] = "hash"
@@ -681,6 +555,9 @@ def _routing(origin: str) -> Iterator[None]:
     Test: `uv run pytest tests/test_judge.py`.
     """
     del origin
+    if _remote():
+        yield
+        return
     _clear_routing()
     yield
     _clear_routing()
@@ -693,7 +570,7 @@ def test_chat_and_eval_team_share_one_origin(origin: str) -> None:
     Changing this: lets the two routes live on different origins. Both calls use PUBLIC_ORIGIN.
     Test: `uv run pytest tests/test_judge.py::test_chat_and_eval_team_share_one_origin`.
     """
-    team = httpx.post(origin + "/api/eval/team", json={}, timeout=30)
+    team = judge_http.post(origin + "/api/eval/team", json={}, timeout=30)
     assert team.status_code == 200, team.text
     key = str(team.json()["api_key"])
     chat = _post(origin, key, {"model": "auto", "messages": [{"role": "user", "content": "origin-ping"}]})
@@ -841,6 +718,8 @@ def test_an_expired_hold_no_longer_blocks(origin: str, monkeypatch: pytest.Monke
     Changing this: releases the hold on a timeout, or keeps blocking after the grace.
     Test: `uv run pytest tests/test_judge.py::test_an_expired_hold_no_longer_blocks`.
     """
+    if _remote():
+        pytest.skip("This check changes the gateway clock and provider settings in process; run it locally.")
     clock = {"now": 1_700_000_000_000}
     monkeypatch.setattr("shared.budgets.now_ms", lambda: clock["now"])
     monkeypatch.setenv("REQUEST_DEADLINE_S", "1")
@@ -1083,13 +962,13 @@ def test_prompt_promote_is_visible_on_the_next_call(origin: str) -> None:
     Changing this: keeps rendering the previous active template after promote.
     Test: `uv run pytest tests/test_judge.py::test_prompt_promote_is_visible_on_the_next_call`.
     """
-    created = httpx.post(
+    created = judge_http.post(
         origin + "/api/prompts",
         json={"name": "judgepromote", "template": "alpha-line {{word}}", "status": "active"},
         timeout=30,
     )
     assert created.status_code == 200, created.text
-    drafted = httpx.post(
+    drafted = judge_http.post(
         origin + "/api/prompts/judgepromote/versions",
         json={"template": "beta-line {{word}}"},
         timeout=30,
@@ -1105,7 +984,7 @@ def test_prompt_promote_is_visible_on_the_next_call(origin: str) -> None:
     assert before.status_code == 200, before.text
     shown = _wait_rows(origin, "promote-before", 1)
     assert "alpha-line pong" in json.dumps(shown[0]["messages"], default=str)
-    promoted = httpx.post(origin + "/api/prompts/judgepromote/promote", json={"version": 2}, timeout=30)
+    promoted = judge_http.post(origin + "/api/prompts/judgepromote/promote", json={"version": 2}, timeout=30)
     assert promoted.status_code == 200, promoted.text
     assert promoted.json()["active"] == 2
     after_body = {
@@ -1128,25 +1007,25 @@ def test_eval_comparison_uses_the_eval_team(origin: str) -> None:
     Changing this: scores with the judge team key, or drops a version or a model from the comparison.
     Test: `uv run pytest tests/test_judge.py::test_eval_comparison_uses_the_eval_team`.
     """
-    created = httpx.post(
+    created = judge_http.post(
         origin + "/api/prompts",
         json={"name": "judgeeval", "template": "judge-v1 {{word}}", "status": "active"},
         timeout=30,
     )
     assert created.status_code == 200, created.text
-    drafted = httpx.post(
+    drafted = judge_http.post(
         origin + "/api/prompts/judgeeval/versions",
         json={"template": "judge-v2 {{word}}"},
         timeout=30,
     )
     assert drafted.status_code == 200, drafted.text
-    dataset = httpx.post(
+    dataset = judge_http.post(
         origin + "/api/eval/datasets",
         json={"name": "judge-ping", "cases": [{"variables": {"word": "pong"}, "expected": "pong"}]},
         timeout=30,
     )
     assert dataset.status_code == 200, dataset.text
-    queued = httpx.post(
+    queued = judge_http.post(
         origin + "/api/eval/runs",
         json={
             "dataset_id": dataset.json()["id"],
@@ -1163,7 +1042,7 @@ def test_eval_comparison_uses_the_eval_team(origin: str) -> None:
     deadline = time.monotonic() + 20
     view: dict[str, object] = {}
     while time.monotonic() < deadline:
-        fetched = httpx.get(origin + f"/api/eval/runs/{run_id}", timeout=30)
+        fetched = judge_http.get(origin + f"/api/eval/runs/{run_id}", timeout=30)
         assert fetched.status_code == 200, fetched.text
         loaded = fetched.json()
         assert isinstance(loaded, dict)

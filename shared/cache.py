@@ -309,10 +309,15 @@ def build_plan(body: dict[str, object], team: TeamKey, requested: str) -> CacheP
     if vector is None or len(vector) != DIM:
         return None
     ttl = team.cache_ttl_seconds if team.cache_ttl_seconds >= 0 else DEFAULT_TTL_SECONDS
+    from shared.providers import judge_mode
+
+    key = policy_key(requested, team.policy)
+    if judge_mode.get():
+        key = "judge-mock:" + key
     return CachePlan(
         team_id=team.team_id,
         user_text=user_text,
-        policy_key=policy_key(requested, team.policy),
+        policy_key=key,
         system_hash=system_hash(messages),
         schema_hash=schema_hash(body),
         embedding=vector,

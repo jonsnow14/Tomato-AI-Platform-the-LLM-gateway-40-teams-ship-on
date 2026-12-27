@@ -451,3 +451,127 @@ On tool and agent traffic, vendor quota breaks first. That traffic never touches
 | 9 | 26 Dec, 23:00 | Judge tests against one public origin. README run steps. |
 | 10 | 26 Dec, 24:00 | Tool-stream overhead, cache-lookup p95, admin UI, shadow, MCP spend tool. |
 | 11 | 27 Dec, 20:00 | Vercel Hobby front door. Compose stays on a free always-on VM. `PUBLIC_ORIGIN` is the `*.vercel.app` URL. |
+
+## Phase 12 — Free public launch through Vercel until 31 January 2027
+
+**Planned:** 27 December 2026. The goal is a public `https://….vercel.app` URL that remains available through **31 January 2027, 23:59 IST**, costs nothing, and does not depend on the user's laptop or any other local host. Provider limits below were checked against official documentation on 27 December 2026; recheck them before creating resources.
+
+### Chosen deployment: Render, Neon, Upstash, and Vercel
+
+**Approved 27 December 2026.** The user cannot complete Oracle Cloud card verification, so this deployment supersedes the earlier Oracle VM plan below. The target is a public working link by **17:00 IST on 27 December 2026**, remaining free through **31 January 2027, 23:59 IST**.
+
+`Vercel Hobby → one free Render web service → Neon Postgres + Upstash Redis`
+
+1. **Neon:** use the Free organization and a Postgres 16 project. The project `tomato-ai-platform` (`weathered-boat-99797734`) was created in AWS Singapore (`aws-ap-southeast-1`), with database `tomato` and 0.25 CU compute. pgvector is available. The application applies migrations at startup. Keep scale-to-zero enabled.
+2. **Upstash:** create one Free Redis database in Singapore. Use its TLS Redis TCP URL (`rediss://...`), not the REST URL.
+3. **Render:** create one Free web service in Singapore from `render.yaml`, using `Dockerfile.render`. Set `DATABASE_URL` to Neon's direct connection string, `REDIS_URL` to Upstash, `GROQ_API_KEY` to a Groq free-plan key, and `PUBLIC_ORIGIN`. Render generates the admin and judge tokens. Do not add paid-provider keys or payment methods.
+4. **Vercel:** create a Hobby project with root directory `deploy/vercel`. Generate its rewrites with `python3 scripts/vercel_config.py --origin https://<render-service>.onrender.com`, deploy, and disable Deployment Protection for the production URL. Set Render's `PUBLIC_ORIGIN` to the stable Vercel production URL.
+5. Verify health, authentication, chat, streaming, cache, traces, evaluations, and the refund agent through the Vercel URL.
+
+The Render service runs the gateway, control plane, trace worker, eval runner, refund agent, and private verification mock in one process and listens on Render's `PORT`. FastEmbed remains enabled. Admin access and the refund endpoint `POST /api/agent/refund` require authentication because Render Free has no SSH access. The MCP spend tool is not exposed publicly.
+
+The combined workers run at startup and whenever a request creates a trace or evaluation. They do not poll Postgres or Redis while idle, allowing Neon to scale to zero. Failures are retried with backoff. Acknowledged traces are deleted from Redis to limit Upstash storage.
+
+Render Free sleeps after 15 minutes without inbound traffic. The next request wakes it, usually in about a minute, so the link remains usable without the laptop but is not guaranteed to respond immediately after idle periods. Allowing the service to sleep also saves Render hours. An optional external monitor can request `/healthz`, which does not query either database; continuous operation would use most of the 750 monthly free hours. Neon Free has 100 CU-hours per month, equivalent to 400 active hours at 0.25 CU. Upstash Free has 500,000 commands per month. Monitor usage weekly and do not upgrade if a limit is reached.
+
+### Previous Oracle VM plan (superseded)
+
+### Recommendation
+
+Run the existing Docker Compose stack on **one Oracle Cloud Infrastructure Always Free Ampere A1 VM**, with **Vercel Hobby** as the public front door. Use **Groq's free plan** for live model calls.
+
+`Vercel Hobby (*.vercel.app) → HTTPS → Caddy on Oracle VM → gateway / control → Postgres + pgvector and Redis`
+
+This is the most practical free setup for this application: the gateway streams SSE responses and loads FastEmbed at startup, and the trace worker and eval runner are long-running processes. Oracle provides enough memory to run all of them together without sleeping. The existing Caddy configuration already obtains a free Let's Encrypt certificate for the VM's public IP, so no custom domain is needed.
+
+| Component | Placement |
+| --- | --- |
+| Public URL | Vercel Hobby, static project in `deploy/vercel`. External rewrites forward the existing paths to the VM over HTTPS. No backend functions and no vendor keys on Vercel. |
+| Ingress | Caddy on the VM, the only application listener published on ports 80 and 443. Port 443 uses the Let's Encrypt IP certificate; port 80 redirects to HTTPS and serves ACME challenges. |
+| Gateway | VM container with `CACHE_EMBED=fastembed`. Keep the MiniLM model baked into the image and preserve SSE streaming. |
+| Control, admin, dashboard | VM container, reached through Caddy. |
+| Trace worker | Continuously running VM container consuming Redis Streams. |
+| Eval runner and refund agent | Add both to Compose on the VM, with `GATEWAY_URL=http://gateway:8080`. Neither receives vendor keys. |
+| Postgres 16 + pgvector | VM container using `pgvector/pgvector:pg16`, on a persistent Docker volume. |
+| Redis Streams | VM container with persistent storage, on the private Compose network. |
+| MCP spend tool | Keep private on the VM; run it over SSH when needed. Do not publish it. |
+| Model provider | Groq free plan. Leave paid-provider keys empty. |
+
+### Free-tier comparison
+
+| Option | Current free limits and constraints | Assessment |
+| --- | --- | --- |
+| **Oracle Cloud Always Free** | Ampere A1: 1,500 OCPU hours and 9,000 GB hours per month, equivalent to 2 OCPUs and 12 GB RAM for an Always Free tenancy. 200 GB combined boot and block storage; use the default 50 GB boot volume. 10 TB outbound data per month. Object Storage: 20 GB combined after the trial. Resources must be in the home region. Signup requires a credit or debit card for verification; Oracle may place a temporary authorization hold. | **Recommended.** Always Free resources continue after the 30-day trial. No request-based sleeping. Oracle may reclaim idle instances, and A1 capacity can be unavailable in some regions. |
+| **Google Cloud e2-micro** | One e2-micro per month in Oregon, Iowa, or South Carolina; 30 GB-months standard persistent disk; 1 GB monthly outbound transfer from North America. | Too small for the full stack with FastEmbed. Google requires a payment method for signup. When a Google free trial ends without upgrading, resources stop; continuing on a paid billing account can incur charges above free limits. |
+| **Render Free** | Web service: 0.1 CPU and 512 MB RAM. Sleeps after 15 minutes without inbound traffic and takes about one minute to wake. 750 free instance hours per workspace per month. Filesystem is ephemeral. No free background workers. Free Postgres is 1 GB and expires after 30 days. Free Key Value is in-memory only. Render can bill bandwidth or build overages if a payment method is attached. | Not suitable as the primary always-on deployment. January has 744 hours, so one continuously running service would nearly exhaust the monthly hours. |
+| **Neon Free + Upstash Free** | Neon: 100 CU-hours per project, 1 GB storage per project, 5 GB public transfer; compute sleeps after 5 minutes. Supports pgvector. Upstash Redis: 1 free database, 250 MB data, 500K commands and 10 GB bandwidth per month. | Usable managed storage for a no-VM demo, but continuous worker polling would consume database compute and Redis commands. |
+| **Cloudflare Containers** | Containers are not available on the Workers Free plan. | Not a free option for this stack. |
+| **Koyeb Free** | One free instance per organization, 512 MB RAM, 0.1 vCPU, 2 GB SSD. | Too small for the combined services and embeddings. |
+| **Vercel Hobby** | 100 GB Fast Data Transfer, 10 GB Fast Origin Transfer, and 1,000,000 CDN requests per month. Functions: 300 seconds maximum, 4 CPU-hours, 360 GB-hours, 1,000,000 invocations. Proxied request timeout: 120 seconds. Hobby is for personal, non-commercial use. | **Recommended front door only.** Exceeding a limit pauses the affected feature; Vercel says a paused Hobby team does not resume automatically when the waiting period ends. |
+
+Sources: [Oracle Always Free](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm), [Oracle Free Tier FAQ](https://www.oracle.com/cloud/free/faq/), [Google Cloud free features](https://docs.cloud.google.com/free/docs/free-cloud-features), [Google Cloud free FAQ](https://docs.cloud.google.com/free/docs/frequently-asked-questions), [Render Free](https://render.com/docs/free), [Render compute plans](https://render.com/docs/compute-plans), [Neon plans](https://neon.com/docs/introduction/plans), [Neon pgvector](https://neon.com/docs/extensions/pgvector), [Upstash Redis](https://upstash.com/pricing/redis), [Cloudflare Containers](https://developers.cloudflare.com/containers/platform/pricing/), [Koyeb instances](https://www.koyeb.com/docs/reference/instances), [Vercel Hobby](https://vercel.com/docs/plans/hobby), [Vercel limits](https://vercel.com/docs/limits).
+
+**No-VM alternative, only if Oracle capacity is unavailable and the user cannot use another VM:** combine the gateway, control plane, trace worker, eval runner, and refund agent into one supervised Render free web service; use Neon Free for Postgres with pgvector and Upstash Free for Redis; keep Vercel in front. This avoids a VM and payment cards if no payment methods are added, but it requires substantial packaging changes, all processes share 512 MB RAM, and the service sleeps when idle. Do not run two continuously active Render services because they would share the 750-hour allowance. Treat this as a degraded demo fallback, not an equivalent always-on service.
+
+### Required preparation and code changes
+
+1. **Add the eval runner and refund agent to Compose.** Neither is currently a Compose service. Add `python -m eval_runner` and `python -m agent` with `restart: unless-stopped`, `DATABASE_URL`, `REDIS_URL`, and `GATEWAY_URL=http://gateway:8080`. Without `GATEWAY_URL`, these processes load the gateway in-process. Do not publish their ports. Update `tests/test_compose.py`, which currently expects six restarting services.
+2. **Persist Redis.** The current Redis service has no named volume. Add a persistent volume and enable append-only persistence (`--appendonly yes`) so budgets, holds, and pending trace streams survive container recreation. Verify recovery after a restart.
+3. **Replace default database credentials.** `docker-compose.yml` hardcodes the Postgres user and password `tomato`. Make the password configurable and generate a strong value on the VM. Set it before the first database initialization.
+4. **Protect public administration.** `control/app.py` registers admin, dashboard, hooks, and prompt routes without an application-wide authentication check. Add authentication for admin writes, dashboard data, and prompt changes, while preserving the public endpoints judges need. Add rate limiting for the unauthenticated `POST /api/eval/team` hook so it cannot be used to exhaust free model quotas. Update the judge tests to send the required credentials.
+5. **Expose the refund agent only if judges need it.** Add an authenticated `POST /api/agent/refund` route through Vercel and Caddy to the agent, or keep the agent private and invoke it over SSH. Do not publish port 8090.
+6. **Configure free model access.** Store only a Groq free-plan key in the VM's `.env`. Check the account's current limits in the Groq console; limits are per organization and can change. Leave xAI, OpenAI, and Sarvam keys empty unless those accounts are confirmed to be free and cannot charge. Keep shadow traffic disabled by default because it doubles model calls.
+7. **Resolve judge-test differences.** The local judge fixture uses a deterministic mock for all four providers. Its eval test pins `grok-4.7` and `openai/gpt-oss-20b`, and other tests expect mock output such as `pong`. With only Groq configured, the full public judge suite is not guaranteed to pass. Before launch, either add a free, explicitly tested public verification mode or adapt the public checks. A free option is to run a private mock provider on the VM for a separate test team or authenticated test mode, while normal traffic uses Groq. Do not route all public traffic to mocks without labeling it.
+8. **Add logging and backup configuration.** Configure Docker log rotation, and add a VM systemd timer or cron job for daily backups. Update the README with the actual Vercel URL after deployment.
+
+### Ordered launch steps
+
+1. **Prepare the repository.** Make the changes above and run the local tests. Build the image on the ARM VM later; do not upload an x86-only image.
+2. **Create or use an Oracle Cloud account.** Choose a home region with multiple availability domains if possible, preferably near the expected users. The home region cannot be changed later. Use a standard Free Tier account and **do not upgrade to Pay As You Go**. Oracle says an upgrade to paid cannot be reversed.
+3. **Create the VM.** In the home region, create one `VM.Standard.A1.Flex` instance with 2 OCPUs and 12 GB RAM, an Always Free Ubuntu ARM image, the default 50 GB boot volume, a public subnet, and a public IPv4 address. Use SSH keys. If capacity is unavailable, try another availability domain or retry later; do not select a paid shape.
+4. **Configure the firewall.** In the Oracle security list, allow public TCP 80 and 443. Allow TCP 22 only from the administrator's current IP when administering the VM. Add persistent OS firewall rules for 80 and 443 as well, because Oracle Ubuntu images can block them locally. Do not open 5432, 6379, 8080, 8081, or 8090.
+5. **Install the runtime on the VM.** Install Docker Engine and the Docker Compose plugin, enable Docker at boot, and clone the repository from GitHub at the reviewed commit. Building on the VM avoids depending on the laptop after launch.
+6. **Create the VM environment.** Copy `.env.example` to `.env`, run `chmod 600 .env`, and set the database credentials, `VM_PUBLIC_IP` to the VM's actual public IPv4, the Groq key, and `TOMATO_EVAL_HOOKS=1`. The Docker image already defaults to `CACHE_EMBED=fastembed`. Start with `docker compose up --build --wait`.
+7. **Verify HTTPS.** Run `curl --fail https://<VM-public-IP>/healthz` without disabling certificate verification. Check `docker compose logs caddy` if issuance fails. Confirm that `pgvector` exists in Postgres.
+8. **Deploy Vercel.** Generate the rewrites with `VM_ORIGIN=https://<VM-public-IP> python3 scripts/vercel_config.py`. Create a **Hobby** project with root directory `deploy/vercel`, then deploy `deploy/vercel` to production. Upload only that directory. Keep CDN caching disabled as configured.
+9. **Set the public origin.** Use the stable production `*.vercel.app` URL, not a per-deployment preview URL. Disable Deployment Protection for that production URL so incognito visitors can open it. Set `PUBLIC_ORIGIN` in the VM's `.env` to that URL and run `docker compose up -d --wait`.
+10. **Verify, then publish the link.** Complete the checks below, configure monitoring and backups, and only then share the Vercel URL.
+
+### Verification before sharing
+
+- With the laptop disconnected from the deployment path, open the Vercel URL in an incognito window and check `GET /healthz`.
+- Through the same Vercel URL, create a team with `POST /api/eval/team`, send a normal chat completion, and confirm an SSE stream arrives incrementally and ends with `data: [DONE]`.
+- Send two identical cacheable requests and confirm the semantic cache works with FastEmbed. Confirm traces appear on the dashboard and PII is redacted.
+- Create an eval run and confirm the eval runner completes it. Send a refund-agent request and confirm it returns a decision.
+- Run `PUBLIC_ORIGIN=<Vercel URL> uv run pytest tests/test_judge.py`. Record any failures caused by live-provider differences and resolve them according to the preparation step above.
+- Confirm HTTP on the VM redirects to HTTPS, and that database, Redis, gateway, control, and agent ports are not reachable from the internet.
+- Reboot the VM during a maintenance window. Confirm Docker and every container restart automatically, HTTPS still works, and existing teams, traces, and budgets remain.
+- Restore a backup into a separate test database on the VM, then remove that test database.
+- Check Oracle cost reports and confirm the account is still Free Tier and costs are zero.
+
+### Preventing charges
+
+- Keep Oracle on the Free Tier account. Do not upgrade to Pay As You Go, even if the console suggests it when capacity is unavailable. Create only resources labeled **Always Free**, in the home region. The US$300 trial credit lasts up to 30 days; do not build anything that depends on it.
+- Keep Vercel on Hobby. Do not start a Pro trial or upgrade.
+- Keep Groq on its free plan and do not add a payment method. Leave other vendor keys unset unless they are equally free.
+- If using the no-VM fallback, do not attach payment methods to Render, Neon, or Upstash.
+- Budget alerts only notify; they do not necessarily stop spending. The main protection is remaining on free accounts and not enabling paid billing.
+
+### Maintenance through 31 January 2027
+
+- **Continuously:** use a free external monitor such as [UptimeRobot Free](https://uptimerobot.com/free-uptime-monitoring/), which checks every 5 minutes and requires no credit card. Monitor the Vercel `https://….vercel.app/healthz` URL and enable email alerts. Five-minute checks are about 9,000 requests per month, well within Vercel's request allowance.
+- **Daily, automated on the VM:** dump Postgres, back up Redis, and copy encrypted backups to Oracle Always Free Object Storage in the home region. Retain a small number of backups, for example seven daily copies, and keep total object storage far below 20 GB. Do not store `.env` in an unencrypted backup. Rotate Docker logs and remove expired cache rows if disk usage grows.
+- **Weekly, and on 1 January:** check Vercel usage, Groq limits, VM CPU, memory, disk, container restarts, Redis stream backlog, backup success, and Oracle costs. Oracle may reclaim an Always Free instance when, over 7 days, CPU and network utilization are below 20% at the 95th percentile and, for A1, memory utilization is also below 20%. Watch for Oracle notices and keep restorable backups; do not upgrade to a paid account to avoid reclamation.
+- **Before the Oracle trial ends:** a trial started on 27 December 2026 would end around 26 January 2027, before the required end date. Confirm every resource is Always Free before that date.
+- **Certificate renewal:** Let's Encrypt IP certificates last 160 hours. Caddy renews them automatically. Keep ports 80 and 443 open and preserve the `caddy-data` volume. Check the certificate weekly.
+- **Updates:** back up before each update, deploy a known commit, and rerun the smoke checks. Roll back to the previous commit if checks fail. Never run `docker compose down -v` on the VM.
+- **If the public IP changes:** update `VM_PUBLIC_IP`, recreate Caddy, wait for the new certificate, regenerate `deploy/vercel/vercel.json`, and redeploy Vercel. The public Vercel URL stays the same.
+- **31 January 2027:** perform a final health check. After the required period, take a final backup and delete cloud resources if the app is no longer needed.
+
+### Earlier decisions this section supersedes
+
+- The **Decision** table's Deploy row and **Phase 9** and **Phase 11** previously left the free VM unspecified. This section selects Oracle Cloud Always Free and records its limits.
+- **Phase 9** and the current Compose setup run the eval runner and refund agent outside Compose. For the public deployment, both run as supervised Compose services on the VM.
+- The original provider setup allowed xAI, Groq, Sarvam, and OpenAI. The zero-cost launch uses Groq's free plan only, unless another provider is confirmed free. This changes the Phase 6 and Phase 9 expectation that live evaluations and chaos checks use all four providers.
+- The earlier public admin and dashboard routing is retained, but administrative access must be authenticated before launch.
+- The existing requirement that Vercel is only the public front door remains in force. The no-VM fallback above would also require changing that deployment design, but still would not move the backend into Vercel functions.

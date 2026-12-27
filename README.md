@@ -39,18 +39,45 @@ The build schedule and the exact judge contract are in the [roadmap](docs/roadma
 
 ## Run
 
+### Render deployment without a payment card
+
+The chosen public deployment uses one **Render Free** web service, **Neon Free** Postgres 16 with pgvector, **Upstash Free** Redis, and **Vercel Hobby**. The VM instructions below remain available for the alternative Docker Compose deployment. The public Vercel URL has not been deployed yet.
+
+`render.yaml` defines one free web service built from `Dockerfile.render`. A single process serves the gateway, control plane, and authenticated refund agent, and runs the trace worker and eval runner. It listens on the `PORT` supplied by Render. FastEmbed is retained. Workers process existing work at startup and wake when new traces or evaluations arrive; they do not poll the databases while idle.
+
+1. Create a Neon Free Postgres 16 project in Singapore. Copy its direct connection string, including `sslmode=require`, for `DATABASE_URL`. The existing project for this deployment is `tomato-ai-platform`.
+2. Create an Upstash Free Redis database in Singapore. Copy the TLS `rediss://...` URL for `REDIS_URL`. Do not use the REST URL.
+3. In Render, create a Blueprint from the repository's `render.yaml`, or create a Free Docker web service in Singapore with Dockerfile path `./Dockerfile.render` and health check `/healthz`. Use only the Free plan and do not attach a payment method.
+4. Set `DATABASE_URL`, `REDIS_URL`, and `GROQ_API_KEY` in Render. Use only a Groq free-plan key. Set `PUBLIC_ORIGIN` initially to a placeholder HTTPS URL and update it after creating Vercel. The Blueprint generates `TOMATO_ADMIN_TOKEN` and `TOMATO_JUDGE_TOKEN`. For a manually created service, generate two different strong tokens and also set `TOMATO_REQUIRE_ADMIN=1` and `TOMATO_EVAL_HOOKS=1`.
+5. Check `https://<render-service>.onrender.com/healthz`. Generate the Vercel configuration:
+
+   ```bash
+   python3 scripts/vercel_config.py --origin https://<render-service>.onrender.com
+   ```
+
+6. Deploy `deploy/vercel` as a Vercel Hobby project with that root directory. Disable Deployment Protection for the production URL. Set `PUBLIC_ORIGIN` on Render to the stable production Vercel URL and redeploy.
+7. Run the judge checks with the Vercel URL and `TOMATO_JUDGE_TOKEN`. Verify a normal chat request separately without that token to confirm live Groq responses.
+
+Render Free does not provide SSH. Call the refund agent through Vercel with `POST /api/agent/refund` and JSON `{"message": "refund order 1001"}`, sending either `X-Tomato-Admin-Token` or `X-Tomato-Judge-Token`. The judge token uses the private mock; the admin token uses the live provider.
+
+Render sleeps after 15 minutes without inbound traffic. The first request afterward can take about a minute to wake the service. No local computer needs to remain running. Neon and Upstash retain the application data across Render restarts. To back up Neon, run `pg_dump` against its direct connection string and store the dump privately.
+
+
 The public origin, `PUBLIC_ORIGIN`, is the Vercel project's `https://….vercel.app` URL. The Docker Compose stack runs on a free always-on VM, and Vercel rewrites public requests to that VM. On the VM, Caddy is the only process that publishes ports, and it publishes 80 and 443. `/healthz` and `/v1/*` go to the gateway. `/api/eval/*`, `/api/prompts`, `/admin`, and `/dashboard` go to the control plane.
 
 This repository is built on a machine that does not deploy that URL. On the VM that will:
 
 ```bash
-cp .env.example .env
-# Put the vendor keys in .env on that host. Do not commit .env.
-# On the VM, also set VM_PUBLIC_IP to the VM's public IP address.
+python3 scripts/init_vm_env.py --public-ip <VM-public-IP>
+# Add only GROQ_API_KEY from a Groq free-plan account to .env. Do not commit .env.
 docker compose up --build --wait
 ```
 
-`docker compose up` starts Postgres, Redis, the gateway, the control plane, the trace worker, and Caddy. The eval runner (`python -m eval_runner`) and the refund agent (`python -m agent`) are separate processes. They are not Compose services. They call the gateway and do not hold vendor keys.
+The initialization script creates `.env` with mode 600 and generates separate database, admin, and verification secrets. It never overwrites an existing `.env`. Set the database password before the first start, because Postgres uses it only when initializing an empty data volume. Leave the xAI, Sarvam, and OpenAI keys empty for the free deployment, and keep shadow traffic disabled.
+
+For local development, copy `.env.example` to `.env` and leave `VM_PUBLIC_IP` empty. An empty `POSTGRES_PASSWORD` uses the local development password `tomato`; an empty admin token leaves local control routes unprotected unless protection is otherwise required.
+
+`docker compose up` starts Postgres, Redis, the gateway, the control plane, the trace worker, the eval runner, the refund agent, the private verification provider, and Caddy. The eval runner and refund agent call `http://gateway:8080` and do not hold vendor keys. Only Caddy publishes ports. Postgres and Redis store their data in persistent volumes, and Redis uses append-only persistence. Docker rotates each service's logs at 10 MB and keeps three files.
 
 The host `.env` names are:
 
@@ -66,6 +93,11 @@ The host `.env` names are:
 | `TOMATO_EVAL_HOOKS` | `1` turns on `POST /api/eval/team` and `GET /api/eval/providers`. The default is `0`, which returns 404. |
 | `VM_PUBLIC_IP` | The VM's public IPv4 or IPv6 address, without a scheme, port, or brackets. Leave empty for local development. |
 | `PUBLIC_ORIGIN` | The Vercel project's `https://….vercel.app` URL. One host for chat, eval, prompts, and the dashboard. |
+| `POSTGRES_PASSWORD` | URL-safe database password used by Postgres and every Compose service. |
+| `TOMATO_ADMIN_TOKEN` | Password for administration, the dashboard, prompts, and evaluation management. Required on a public VM. |
+| `TOMATO_REQUIRE_ADMIN` | Set to `1` to require admin authentication outside VM mode. |
+| `TOMATO_JUDGE_TOKEN` | Separate secret that enables authenticated deterministic verification requests. |
+| `TOMATO_TEAM_CREATE_PER_MINUTE`, `TOMATO_TEAM_CREATE_PER_DAY` | Global limits for unauthenticated team creation on a protected deployment. Defaults are 20 and 200. |
 
 Provider names used by routing and by `X-Tomato-Chaos: fail-provider=<name>` are `xai`, `groq`, `sarvam`, and `openai`. `auto` and an unknown model id follow the team policy. A known model id stays on the provider that lists it. The policy defaults are:
 
@@ -81,6 +113,8 @@ The judge checks call `PUBLIC_ORIGIN` only:
 ```bash
 PUBLIC_ORIGIN=https://your-project.vercel.app uv run pytest tests/test_judge.py
 ```
+
+For a protected deployment, export `TOMATO_JUDGE_TOKEN` in the shell running the checks before running this command. Do not put the token directly in a saved shell command or commit it. Requests with `X-Tomato-Judge-Token` use the private deterministic mock and return `X-Tomato-Provider-Mode: mock`. Evaluation runs created with that token use the same mock and do not change live routing quality ranks. Normal requests continue to use the configured live providers. Invalid verification tokens are rejected. The expired-hold check runs only locally because it changes the gateway clock and provider settings in process.
 
 Set `TOMATO_EVAL_HOOKS=1` on that origin before the run. The other files under `tests/` call the apps in process. When `PUBLIC_ORIGIN` is unset, `tests/test_judge.py` starts a local origin for the duration of that file so the same checks can run on a build machine.
 
@@ -125,6 +159,51 @@ In VM mode, port 443 serves the application over HTTPS, and port 80 redirects ap
 When `VM_PUBLIC_IP` is empty, Compose uses `deploy/Caddyfile` for local development: HTTP on port 80 and HTTPS on `localhost` with Caddy's internal certificate. If `PUBLIC_ORIGIN` is an HTTPS URL and `VM_PUBLIC_IP` is empty, Caddy refuses to start rather than exposing the local HTTP configuration on a public deployment.
 
 The rewrites preserve the path, method, query string, and body for `/healthz`, `/v1/*`, `/api/eval/*`, `/api/prompts`, `/api/prompts/*`, `/admin`, and `/dashboard`. Admin and dashboard subpaths are also forwarded. CDN caching is disabled for these responses.
+
+### Administration and the private refund agent
+
+On a public VM, the control plane requires authentication for `/admin`, `/dashboard`, prompts, and evaluation management. In a browser, sign in with username `admin` and the value of `TOMATO_ADMIN_TOKEN` as the password. API clients can send that value in `X-Tomato-Admin-Token`. The verification token can access prompts, evaluation management, and the dashboard, but not `/admin`.
+
+Health checks and provider discovery remain public. `POST /api/eval/team` remains available without credentials when `TOMATO_EVAL_HOOKS=1`, subject to the global rate limits above. The limiter returns 429 when a limit is exceeded and 503 if Redis is unavailable. The VM refuses to start the public services without an admin token or with the default database password.
+
+The refund agent is private. To request a decision, connect to the VM over SSH and run this from the repository directory:
+
+```bash
+docker compose exec -T agent python -c 'import json, urllib.request; r = urllib.request.Request("http://127.0.0.1:8090/refund", data=json.dumps({"message": "Please refund order 1001"}).encode(), headers={"Content-Type": "application/json"}); print(urllib.request.urlopen(r, timeout=60).read().decode())'
+```
+
+### Backups
+
+The following setup assumes the repository is in `/opt/tomato-ai-platform`. If it is elsewhere, change `WorkingDirectory` and `ExecStart` in `deploy/systemd/tomato-backup.service`.
+
+```bash
+sudo sh -c 'umask 077; set -C; openssl rand -hex 32 > /etc/tomato-backup.key'
+sudo install -m 600 deploy/backup.env.example /etc/tomato-backup.env
+sudo cp deploy/systemd/tomato-backup.service deploy/systemd/tomato-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now tomato-backup.timer
+sudo systemctl start tomato-backup.service
+```
+
+Create the encryption key only once, and keep a separate copy of it somewhere safe. Backups run daily at 02:30 IST, with up to ten minutes of random delay. Each encrypted archive contains a Postgres custom-format dump and a Redis RDB snapshot. The script keeps seven local backups in `/var/backups/tomato`.
+
+Local backups are lost if the VM disk is lost. For optional off-host backups, set `TOMATO_BACKUP_BUCKET` in `/etc/tomato-backup.env` to an Oracle Object Storage bucket within the free allowance, install the OCI CLI, and grant the VM's instance principal permission to write to that bucket. Configure a lifecycle rule to delete old objects from the bucket; the script prunes only local copies.
+
+To restore Postgres into a separate test database:
+
+```bash
+umask 077
+restore_dir=$(mktemp -d)
+sudo openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in /var/backups/tomato/<backup-file>.tar.enc -pass file:/etc/tomato-backup.key -out "$restore_dir/backup.tar"
+tar -xf "$restore_dir/backup.tar" -C "$restore_dir"
+docker compose exec -T postgres createdb -U tomato tomato_restore_test
+docker compose exec -T postgres pg_restore -U tomato -d tomato_restore_test --no-owner --exit-on-error < "$restore_dir/postgres.dump"
+# After checking the restored data:
+docker compose exec -T postgres dropdb -U tomato tomato_restore_test
+```
+
+Postgres and Redis snapshots are taken separately and are not a single cross-service transaction. Redis loads its append-only files in preference to an RDB snapshot. To restore Redis, preserve the existing Redis volume and copy the extracted `redis.rdb` to `dump.rdb` in a new, separate data directory. Start a separate Redis instance on that directory with append-only persistence disabled, verify the data, then enable append-only persistence on that instance and wait for its rewrite to finish before switching the application to it. Remove the temporary decrypted files after restoring.
+
 
 ### Load test
 

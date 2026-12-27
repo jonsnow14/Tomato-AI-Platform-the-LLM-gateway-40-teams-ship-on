@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up Tomato AI Platform Postgres and Redis
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tomato-ai-platform
+EnvironmentFile=/etc/tomato-backup.env
+ExecStart=/bin/bash /opt/tomato-ai-platform/deploy/backup.sh
+UMask=0077

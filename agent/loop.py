@@ -108,7 +108,12 @@ def gateway_headers(api_key: str) -> dict[str, str]:
     Changing this: sends a vendor key, or drops the bearer token so the gateway returns 401.
     Test: `uv run pytest tests/test_agent.py::test_gateway_headers_use_the_team_key_only`.
     """
-    return {"Authorization": f"Bearer {api_key}"}
+    headers = {"Authorization": f"Bearer {api_key}"}
+    from shared.providers import judge_mode
+
+    if judge_mode.get() and os.environ.get("TOMATO_JUDGE_TOKEN", ""):
+        headers["X-Tomato-Judge-Token"] = os.environ["TOMATO_JUDGE_TOKEN"]
+    return headers
 
 
 def _connect() -> psycopg.Connection:

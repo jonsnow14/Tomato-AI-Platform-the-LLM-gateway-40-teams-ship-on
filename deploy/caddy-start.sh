@@ -18,6 +18,10 @@ if [ -n "${VM_PUBLIC_IP:-}" ]; then
 		*[!0-9.]*) invalid ;;
 		*) VM_TLS_HOST="$VM_PUBLIC_IP" ;;
 	esac
+	if [ -z "${TOMATO_ADMIN_TOKEN:-}" ]; then
+		echo "TOMATO_ADMIN_TOKEN is required on the public VM" >&2
+		exit 1
+	fi
 	export VM_TLS_HOST
 	exec caddy run --config /etc/caddy/Caddyfile.vm --adapter caddyfile
 fi

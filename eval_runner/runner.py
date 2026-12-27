@@ -438,7 +438,11 @@ async def post_completion(
     records latency from somewhere other than this call.
     Test: `uv run pytest tests/test_prompts.py::test_eval_compares_versions_and_a_second_run_fits`.
     """
+    from shared.providers import judge_mode
+
     headers = {"Authorization": f"Bearer {api_key}"}
+    if judge_mode.get():
+        headers["X-Tomato-Judge-Token"] = os.environ.get("TOMATO_JUDGE_TOKEN", "")
     if prompt_header:
         headers["X-Tomato-Prompt"] = prompt_header
     started = time.perf_counter()
@@ -723,7 +727,31 @@ async def write_quality_ranks(comparison: list[dict[str, object]]) -> None:
         await client.aclose()
 
 
+def _is_judge_run(run_id: str) -> bool:
+    with _connect() as conn:
+        found = conn.execute(
+            "SELECT judge_mock FROM eval_runs WHERE id = %s::uuid", (run_id,)
+        ).fetchone()
+    return bool(found and found[0])
+
+
 async def finish(row: dict[str, object]) -> None:
+    from shared.providers import judge_mode
+
+    run_id = str(row["id"])
+    try:
+        mock = await asyncio.to_thread(_is_judge_run, run_id)
+    except Exception:
+        await asyncio.to_thread(mark_failed, run_id)
+        raise
+    token = judge_mode.set(mock)
+    try:
+        await _finish(row)
+    finally:
+        judge_mode.reset(token)
+
+
+async def _finish(row: dict[str, object]) -> None:
     """Score one claimed run through the gateway and store the comparison.
 
     Used by: execute_run and run_forever.
@@ -733,12 +761,17 @@ async def finish(row: dict[str, object]) -> None:
     """
     run_id = str(row["id"])
     try:
+        from shared.providers import judge_mode
+
+        if judge_mode.get() and not os.environ.get("TOMATO_JUDGE_TOKEN", ""):
+            raise RuntimeError("verification mode is disabled")
         api_key, _team_id = await ensure_runner_key()
         cases = await asyncio.to_thread(load_cases, str(row["dataset_id"]))
         scores = await score_cases(row, cases, api_key)
         comparison = aggregate(scores)
         await asyncio.to_thread(save_done, run_id, scores, comparison)
-        await write_quality_ranks(comparison)
+        if not judge_mode.get():
+            await write_quality_ranks(comparison)
     except Exception:
         try:
             await asyncio.to_thread(mark_failed, run_id)

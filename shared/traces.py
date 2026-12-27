@@ -218,10 +218,11 @@ async def _xadd(encoded: str) -> None:
     Changing this: writes a different stream or drops the length cap. The field name is event.
     Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
     """
+    maxlen = int(os.environ.get("TOMATO_TRACE_MAXLEN", str(MAXLEN)))
     await _client().xadd(
         stream_name(),
         {"event": encoded},
-        maxlen=MAXLEN,
+        maxlen=maxlen,
         approximate=True,
     )
 
@@ -257,8 +258,16 @@ async def enqueue_trace(payload: dict[str, object]) -> None:
             log.warning("trace drop counter failed")
         return
     try:
-        await asyncio.wait_for(_xadd(encoded), timeout=BUDGET_S)
+        configured = os.environ.get("TOMATO_TRACE_TIMEOUT_MS", "").strip()
+        timeout = float(configured) / 1000 if configured else BUDGET_S
+        await asyncio.wait_for(_xadd(encoded), timeout=timeout)
+        from shared.wakeup import notify
+
+        notify("traces")
     except Exception as exc:
+        from shared.wakeup import notify
+
+        notify("traces")
         log.warning(
             "trace enqueue dropped team=%s error=%s",
             payload.get("team_id"),

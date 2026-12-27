@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: tomato-ai-platform
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: dev
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeployTrigger: "off"
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: PUBLIC_ORIGIN
+        sync: false
+      - key: TOMATO_ADMIN_TOKEN
+        generateValue: true
+      - key: TOMATO_JUDGE_TOKEN
+        generateValue: true
+      - key: TOMATO_REQUIRE_ADMIN
+        value: "1"
+      - key: TOMATO_EVAL_HOOKS
+        value: "1"
+      - key: CACHE_EMBED
+        value: fastembed
+      - key: TOMATO_TRACE_TIMEOUT_MS
+        value: "2000"
+      - key: TOMATO_TRACE_MAXLEN
+        value: "10000"
+      - key: USD_INR
+        value: "84"

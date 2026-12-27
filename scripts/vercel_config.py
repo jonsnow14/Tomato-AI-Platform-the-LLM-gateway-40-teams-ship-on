@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = ROOT / "deploy" / "vercel" / "vercel.json"
 
-EXACT_PATHS = ("/healthz", "/api/prompts", "/admin", "/dashboard")
+EXACT_PATHS = ("/healthz", "/api/prompts", "/admin", "/dashboard", "/api/agent/refund")
 PREFIX_PATHS = ("/v1", "/api/eval", "/api/prompts", "/admin", "/dashboard")
 
 

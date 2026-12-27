@@ -199,6 +199,10 @@ def schedule_shadow(
     The queued task uses copies of the messages and tools. The client body is unchanged.
     Test: `uv run pytest tests/test_shadow.py::test_shadow_copy_is_absent_from_the_client_body`.
     """
+    from shared.providers import judge_mode
+
+    if judge_mode.get():
+        return
     model = team.shadow_model.strip()
     if not model or response.status_code >= 400:
         return

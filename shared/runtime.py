@@ -30,6 +30,19 @@ def configure_logging() -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+def check_public_secrets() -> None:
+    """Refuse to serve a public VM with the local development database password."""
+    if not os.environ.get("VM_PUBLIC_IP", ""):
+        return
+    from urllib.parse import urlsplit
+
+    password = urlsplit(os.environ.get("DATABASE_URL", "")).password
+    if not password or password == "tomato":
+        raise RuntimeError("Set a strong POSTGRES_PASSWORD before starting the public VM")
+    if not os.environ.get("TOMATO_ADMIN_TOKEN", ""):
+        raise RuntimeError("Set TOMATO_ADMIN_TOKEN before starting the public VM")
+
+
 def serve(app_path: str, port: int) -> None:
     """Configure logging, apply migrations, then run one ASGI app on 0.0.0.0 at the given
     port.
@@ -41,6 +54,8 @@ def serve(app_path: str, port: int) -> None:
     Test: `uv run pytest tests/test_migrate.py tests/test_health.py`.
     """
     configure_logging()
+    if app_path == "control.app:app":
+        check_public_secrets()
     apply_migrations()
     uvicorn.run(app_path, host="0.0.0.0", port=port, log_level="info")
 

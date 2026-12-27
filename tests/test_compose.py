@@ -23,7 +23,7 @@ def test_only_caddy_publishes_ports() -> None:
 
 
 def test_every_service_restarts() -> None:
-    """Assert each of the six Compose services sets restart: unless-stopped.
+    """Assert each of the nine always-on Compose services sets restart: unless-stopped.
 
     Used by: pytest. Production code does not call it.
     Changing this: lets a service stay down after a crash. The count is postgres, redis, gateway,
@@ -31,7 +31,7 @@ def test_every_service_restarts() -> None:
     Test: `uv run pytest tests/test_compose.py::test_every_service_restarts`.
     """
     text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert text.count("restart: unless-stopped") == 6
+    assert text.count("restart: unless-stopped") == 9
 
 
 def test_caddy_routes_healthz_to_gateway() -> None:

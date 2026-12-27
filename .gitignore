@@ -41,3 +41,6 @@ docs/code-walk-build-day-25th-dec.md
 
 # Vercel project link and build output
 .vercel/
+
+# Local database backups
+backups/

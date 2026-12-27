@@ -1,4 +1,5 @@
 from control.admin import router as admin_router
+from control.security import ControlSecurity
 from control.dashboard import router as dashboard_router
 from control.hooks import router as hooks_router
 from control.prompts import router as prompts_router
@@ -23,3 +24,4 @@ app.include_router(hooks_router)
 app.include_router(prompts_router)
 app.include_router(dashboard_router)
 app.include_router(admin_router)
+app.add_middleware(ControlSecurity)

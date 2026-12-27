@@ -167,6 +167,7 @@ def test_startup_selects_configuration(
             "VM_PUBLIC_IP": ip,
             "PUBLIC_ORIGIN": origin,
             "VM_TLS_HOST": "",
+            "TOMATO_ADMIN_TOKEN": "test-admin-token",
         }
     )
     result = subprocess.run(
