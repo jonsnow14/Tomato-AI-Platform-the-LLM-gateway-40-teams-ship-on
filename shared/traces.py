@@ -145,9 +145,9 @@ def new_trace(team_id: str, key_id: str, policy: str, started: float) -> TraceDr
 def take_messages(draft: TraceDraft, body: object) -> None:
     """Copy request messages onto the draft unless TRACE_MESSAGES is off.
 
-    Used by: gateway.chat.chat_completions after the JSON body parses.
+    Used by: gateway.chat._record_messages after redaction, so the stored text is the redacted form.
     Changing this: stores message text when the switch is off, or drops the demo body. The
-    bearer key is not part of the body copied here.
+    bearer key is not part of the body copied here. Raw PII must already be gone.
     Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
     """
     flag = os.environ.get("TRACE_MESSAGES", "1").strip().lower()
@@ -174,39 +174,56 @@ def inr_for(provider: Provider, model_id: str, prompt_tokens: int, completion_to
     return format(rupees.quantize(Decimal("0.000000001")), "f")
 
 
-def _client() -> Redis:
-    """Open a Redis client for one trace command.
+_loop_clients: dict[int, Redis] = {}
 
-    Used by: _xadd and _incr_dropped. Each call opens and closes its own client.
-    Changing this: drops decode_responses and makes the event field bytes. A shared client
-    would cross event loops between requests.
-    Test: `uv run pytest tests/test_traces.py`.
+
+def _client() -> Redis:
+    """Return the Redis client for this event loop, opening it on first use.
+
+    Used by: _xadd and _incr_dropped. One loop keeps one client so a later XADD does not
+    pay for a new TCP handshake inside the 5 ms budget. A client is never shared across loops.
+    Changing this: opens a client on the wrong loop, or closes it after every command so a
+    cache-sized event misses the budget.
+    Test: `uv run pytest tests/test_traces.py tests/test_judge.py::test_cache_isolation_exact_hit_order_miss_and_redacted_miss`.
     """
-    return Redis.from_url(
+    loop_id = id(asyncio.get_running_loop())
+    client = _loop_clients.get(loop_id)
+    if client is not None:
+        return client
+    client = Redis.from_url(
         os.environ["REDIS_URL"],
         decode_responses=True,
         socket_connect_timeout=1,
         socket_timeout=1,
     )
+    _loop_clients[loop_id] = client
+    return client
 
 
-async def _xadd(payload: dict[str, object]) -> None:
-    """Append one event to the trace stream with MAXLEN ~ 100000.
+def _forget_client() -> Redis | None:
+    """Drop the Redis client for this loop so the next command reconnects.
 
-    Used by: enqueue_trace, inside the time budget.
+    Used by: enqueue_trace after a cancelled or failed XADD. The cancelled command can leave
+    the shared client unusable.
+    Changing this: reuses a client that was cancelled mid-command, so later traces fail.
+    Test: `uv run pytest tests/test_traces.py::test_a_slow_redis_does_not_hold_the_completion`.
+    """
+    return _loop_clients.pop(id(asyncio.get_running_loop()), None)
+
+
+async def _xadd(encoded: str) -> None:
+    """Append one encoded event to the trace stream with MAXLEN ~ 100000.
+
+    Used by: enqueue_trace, inside the time budget. The JSON is already encoded.
     Changing this: writes a different stream or drops the length cap. The field name is event.
     Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
     """
-    client = _client()
-    try:
-        await client.xadd(
-            stream_name(),
-            {"event": json.dumps(payload, separators=(",", ":"))},
-            maxlen=MAXLEN,
-            approximate=True,
-        )
-    finally:
-        await client.aclose()
+    await _client().xadd(
+        stream_name(),
+        {"event": encoded},
+        maxlen=MAXLEN,
+        approximate=True,
+    )
 
 
 async def _incr_dropped() -> None:
@@ -216,25 +233,43 @@ async def _incr_dropped() -> None:
     Changing this: hides dropped traces. The completion still returns.
     Test: `uv run pytest tests/test_traces.py::test_a_slow_redis_does_not_hold_the_completion`.
     """
-    client = _client()
-    try:
-        await client.incr(DROPPED_KEY)
-    finally:
-        await client.aclose()
+    await _client().incr(DROPPED_KEY)
 
 
 async def enqueue_trace(payload: dict[str, object]) -> None:
     """XADD the event. On a miss of the 5 ms budget, count a drop and return.
 
-    Used by: emit_trace. The caller has already built the redacted event.
+    Used by: emit_trace. The caller has already built the redacted event. JSON encoding
+    happens before the budget, so the 5 ms covers the Redis command.
     Changing this: waits on Redis for the whole insert path, or drops a trace without counting it.
     The payload is not logged.
-    Test: `uv run pytest tests/test_traces.py::test_a_slow_redis_does_not_hold_the_completion`.
+    Test: `uv run pytest tests/test_traces.py::test_a_slow_redis_does_not_hold_the_completion tests/test_judge.py::test_cache_isolation_exact_hit_order_miss_and_redacted_miss`.
     """
     try:
-        await asyncio.wait_for(_xadd(payload), timeout=BUDGET_S)
-    except Exception:
-        log.warning("trace enqueue dropped team=%s", payload.get("team_id"))
+        encoded = json.dumps(payload, separators=(",", ":"))
+    except (TypeError, ValueError):
+        log.warning("trace enqueue dropped team=%s error=TypeError", payload.get("team_id"))
+        encoded = ""
+    if not encoded:
+        try:
+            await asyncio.wait_for(_incr_dropped(), timeout=0.05)
+        except Exception:
+            log.warning("trace drop counter failed")
+        return
+    try:
+        await asyncio.wait_for(_xadd(encoded), timeout=BUDGET_S)
+    except Exception as exc:
+        log.warning(
+            "trace enqueue dropped team=%s error=%s",
+            payload.get("team_id"),
+            exc.__class__.__name__,
+        )
+        stale = _forget_client()
+        if stale is not None:
+            try:
+                await asyncio.wait_for(stale.aclose(), timeout=0.05)
+            except Exception:
+                log.warning("trace client close failed")
         try:
             await asyncio.wait_for(_incr_dropped(), timeout=0.05)
         except Exception:

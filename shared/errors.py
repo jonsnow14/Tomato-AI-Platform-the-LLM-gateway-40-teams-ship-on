@@ -26,8 +26,8 @@ def error_response(
 ) -> JSONResponse:
     """Return a JSONResponse whose body is error_body at the given HTTP status.
 
-    Used by: gateway.chat for validation failures, auth failures, RPM and budget 429s, a non-JSON
-    provider body, and the final 503s. RPM 429s pass a Retry-After header.
+    Used by: gateway.chat for validation failures, auth failures, a blocked topic, RPM and budget
+    429s, a non-JSON provider body, and the final 503s. RPM 429s pass a Retry-After header.
     Changing this: changes the status or the body of every gateway error that goes through this helper.
     The eval hook's team_create_failed body is built separately.
     Test: `uv run pytest tests/test_gateway_contract.py::test_missing_and_unknown_keys_are_rejected tests/test_budgets.py::test_tiny_rpm_and_budget_return_429`.

@@ -1,8 +1,10 @@
 """OpenAI-compatible chat completions. The gateway does not run tools.
 
-A request walks the team policy. RPM and a budget hold run before any provider
-call. An eligible cache hit reserves the stored cost and skips the provider.
-Chaos and an open breaker skip a provider before any network call.
+A request walks the team policy. Redaction and a blocked-topic check run before
+the cache and before any provider call. RPM and a budget hold also run before
+any provider call. An eligible cache hit reserves the stored cost and skips the
+provider. Chaos and an open breaker skip a provider before any network call.
+A JSON schema is validated after the provider answers, with one repair call.
 Retries stay on one provider until a token is sent, then the next provider is
 called with a model id it lists. The trace is a best-effort Redis enqueue after
 the outcome, not a Postgres insert on the hot path.
@@ -45,7 +47,9 @@ from shared.cache import (
 from shared.errors import error_response
 from shared.prompts import apply_prompt
 from shared.providers import Provider, load_providers
+from shared.redact import redact_messages, redact_text, topic_blocked
 from shared.routing import model_for, order_providers, pin_primary, retry_wait_s
+from shared.schema import response_schema, schema_errors
 from shared.traces import TraceDraft, emit_trace, inr_for, new_trace, take_messages
 from shared.usage import store_usage
 
@@ -82,10 +86,12 @@ def _outbound_body(body: dict[str, object], model: str, stream: bool, output_cap
     stream_options.include_usage on a stream. Copy the reserved output cap into
     max_tokens. For gpt-6-luna with tools, set reasoning_effort to none when the client did not.
 
-    Used by: _one_provider, once per attempt. The client body is not forwarded whole.
-    Changing this: drops a field the client sent, or stops forcing include_usage. The contract test
-    checks that a client include_usage of false is overwritten, and that only gpt-6-luna
-    gains reasoning_effort.
+    Used by: _one_provider, once per attempt, and by the schema repair call. The client body is not
+    forwarded whole. Message text is redacted again here. The count of that pass is not
+    added, because chat_completions already counted the first pass.
+    Changing this: drops a field the client sent, stops forcing include_usage, or sends raw PII.
+    The contract test checks that a client include_usage of false is overwritten, and that
+    only gpt-6-luna gains reasoning_effort.
     Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_gateway_contract.py::test_auto_uses_xai_default_and_a_known_model_stays_pinned`.
     """
     payload: dict[str, object] = {"model": model, "messages": body["messages"]}
@@ -106,6 +112,9 @@ def _outbound_body(body: dict[str, object], model: str, stream: bool, output_cap
     payload["max_tokens"] = output_cap
     if "max_completion_tokens" in payload:
         payload["max_completion_tokens"] = output_cap
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        redact_messages(messages)
     return payload
 
 
@@ -614,6 +623,151 @@ def _stream_response(
     )
 
 
+def _record_messages(draft: TraceDraft, body: object) -> None:
+    """Redact message text and copy that text onto the trace.
+
+    Used by: chat_completions after validation, after a prompt error, and after a rendered prompt.
+    Changing this: stores a phone or email on the trace, or counts a second pass as new redactions.
+    A second call on text that is already redacted adds zero. Numbered agent tokens stay.
+    Test: `uv run pytest tests/test_judge.py::test_pii_is_absent_from_the_recorded_body tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    """
+    messages = body.get("messages") if isinstance(body, dict) else None
+    draft.pii_redactions += redact_messages(messages)
+    take_messages(draft, body)
+
+
+def _repair_note(schema: dict[str, object], errors: list[str]) -> str:
+    """Build the user message for the one schema repair call.
+
+    Used by: _repair_completion. The note contains the schema and the validator errors.
+    Changing this: hides the errors from the repair model, or pastes the raw assistant text
+    into the note. The caller redacts the note before it is sent.
+    Test: `uv run pytest tests/test_judge.py::test_schema_repair_returns_valid_json`.
+    """
+    return (
+        "The previous answer did not match the JSON schema.\n"
+        "Schema: " + json.dumps(schema, sort_keys=True, default=str) + "\n"
+        "Validator errors: " + "; ".join(errors) + "\n"
+        "Return only JSON that matches the schema."
+    )
+
+
+def _with_schema_error(parsed: dict[str, object]) -> dict[str, object]:
+    """Return a copy of the provider completion with an error field added.
+
+    Used by: _repair_completion when the repair is missing or still invalid.
+    Changing this: drops the original choices, or returns a gateway 400 instead of the body
+    the client can read. The trace is still written for that completion.
+    Test: `uv run pytest tests/test_judge.py::test_a_failed_schema_repair_adds_an_error`.
+    """
+    copied = dict(parsed)
+    copied["error"] = {
+        "message": "Response did not match the schema",
+        "type": "invalid_request_error",
+        "code": "schema_invalid",
+    }
+    return copied
+
+
+async def _repair_completion(
+    body: dict[str, object],
+    provider: Provider,
+    model: str,
+    output_cap: int,
+    deadline: float,
+    parsed: dict[str, object],
+    draft: TraceDraft,
+) -> dict[str, object]:
+    """Validate assistant text against the request schema. On failure, call the provider once more.
+
+    Used by: _one_provider when response_format carries a JSON schema. A match returns the
+    original completion. A repair that matches returns the repair completion. Anything else
+    returns the original plus an error field.
+    Changing this: skips the repair, repairs more than once, or sends the repair note without
+    redaction. The repair uses the same provider and model and is not streamed.
+    Test: `uv run pytest tests/test_judge.py::test_schema_repair_returns_valid_json tests/test_judge.py::test_a_failed_schema_repair_adds_an_error`.
+    """
+    schema = response_schema(body)
+    if schema is None:
+        return parsed
+    errors = schema_errors(_assistant_text(parsed), schema)
+    if not errors:
+        return parsed
+    note, count = redact_text(_repair_note(schema, errors))
+    draft.pii_redactions += count
+    messages = body.get("messages")
+    copied = list(messages) if isinstance(messages, list) else []
+    repair_body = dict(body)
+    repair_body["messages"] = [*copied, {"role": "user", "content": note}]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _with_schema_error(parsed)
+    payload = _outbound_body(repair_body, model, False, output_cap)
+    attempt = await _send(provider, payload, False, min(provider.timeout_s, remaining))
+    if attempt.kind != "json" or attempt.response is None:
+        return _with_schema_error(parsed)
+    try:
+        repaired = json.loads(attempt.response.body)
+    except (TypeError, json.JSONDecodeError):
+        repaired = None
+    if not isinstance(repaired, dict):
+        return _with_schema_error(parsed)
+    if schema_errors(_assistant_text(repaired), schema):
+        return _with_schema_error(parsed)
+    return repaired
+
+
+async def _schema_stream(
+    parsed: dict[str, object],
+    text: str,
+    toolish: bool,
+    team: TeamKey,
+    provider: Provider,
+    requested: str,
+    model: str,
+    hold: Hold | None,
+    draft: TraceDraft,
+    started: float,
+    usage: object,
+    provider_id: str,
+) -> StreamingResponse:
+    """Settle a buffered schema completion and emit one clean SSE sequence.
+
+    Used by: _one_provider when the client asked for a stream and the request has a JSON schema.
+    The provider call was not streamed. The client does not see the broken JSON.
+    Changing this: proxies the provider stream, or omits the settled usage from the SSE usage chunk.
+    The trace is enqueued when the generator finishes.
+    Test: `uv run pytest tests/test_judge.py::test_stream_schema_repair_emits_one_clean_sequence`.
+    """
+    ttft_ms = int((time.monotonic() - started) * 1000)
+    charged = await _settle(hold, team, provider, requested, model, provider_id, usage, text)
+    _note_charge(draft, provider, model, charged, ttft_ms)
+    draft.status = "success"
+    draft.error_type = None
+    remember_store(draft, text, toolish)
+    prompt_tokens = draft.prompt_tokens
+    completion_tokens = draft.completion_tokens
+
+    async def generate() -> AsyncIterator[bytes]:
+        """Yield the repaired SSE chunks, then enqueue the trace.
+
+        Used by: the StreamingResponse returned by _schema_stream.
+        Changing this: emits the broken provider JSON, or skips the trace for a schema stream.
+        Test: `uv run pytest tests/test_judge.py::test_stream_schema_repair_emits_one_clean_sequence`.
+        """
+        try:
+            for chunk in sse_chunks(draft.request_id, model, text, prompt_tokens, completion_tokens):
+                yield chunk
+        finally:
+            await emit_trace(draft)
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 async def _one_provider(
     body: dict[str, object],
     team: TeamKey,
@@ -636,6 +790,7 @@ async def _one_provider(
     Changing this: changes retry, fallback, and breaker accounting for one hop. A 4xx other than a
     missing model returns immediately. A missing model does not count as a failure.
     After the first streamed token the stream helper owns the outcome and the trace enqueue.
+    A JSON schema is buffered, including when the client asked for a stream, and repaired once.
     Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
     """
     model = model_for(provider, requested, policy)
@@ -647,16 +802,18 @@ async def _one_provider(
             if probing:
                 await release_probe(provider.name)
             return None
-        payload = _outbound_body(body, model, stream, output_cap)
+        schema = response_schema(body)
+        use_stream = stream and schema is None
+        payload = _outbound_body(body, model, use_stream, output_cap)
         log.info(
             "completion team=%s provider=%s requested=%s outbound=%s stream=%s",
             team.team_id,
             provider.name,
             requested,
             model,
-            stream,
+            use_stream,
         )
-        attempt = await _send(provider, payload, stream, min(provider.timeout_s, remaining))
+        attempt = await _send(provider, payload, use_stream, min(provider.timeout_s, remaining))
         if attempt.kind == "json" and attempt.response is not None:
             await record_outcome(provider.name, "ok")
             await record_ttft(provider.name, int((time.monotonic() - attempt.started) * 1000))
@@ -665,15 +822,42 @@ async def _one_provider(
                 parsed = json.loads(data)
             except json.JSONDecodeError:
                 parsed = None
+            if schema is not None and isinstance(parsed, dict):
+                parsed = await _repair_completion(
+                    body,
+                    provider,
+                    model,
+                    output_cap,
+                    deadline,
+                    parsed,
+                    draft,
+                )
             text = _assistant_text(parsed) if isinstance(parsed, dict) else ""
             toolish = saw_tool_call(parsed) if isinstance(parsed, dict) else False
             usage = parsed.get("usage") if isinstance(parsed, dict) else None
             provider_id = str(parsed.get("id") or "") if isinstance(parsed, dict) else ""
+            if stream and schema is not None and isinstance(parsed, dict):
+                return await _schema_stream(
+                    parsed,
+                    text,
+                    toolish,
+                    team,
+                    provider,
+                    requested,
+                    model,
+                    hold,
+                    draft,
+                    attempt.started,
+                    usage,
+                    provider_id,
+                )
             charged = await _settle(hold, team, provider, requested, model, provider_id, usage, text)
             _note_charge(draft, provider, model, charged, int((time.monotonic() - attempt.started) * 1000))
             draft.status = "success"
             draft.error_type = None
             remember_store(draft, text, toolish)
+            if schema is not None and isinstance(parsed, dict):
+                return JSONResponse(content=parsed)
             return attempt.response
         if attempt.kind == "stream":
             return _stream_response(attempt, team, provider, requested, model, hold, draft)
@@ -815,17 +999,19 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     them until one responds. The route uses response_model=None because the result is
     either JSON or a stream. RPM and budget are checked before any provider call.
     A trace is enqueued after the outcome, with a 5 ms Redis budget. A named prompt is
-    rendered into the system message before the budget reserve. An eligible cache lookup
-    runs before the provider. A hit replays the stored completion and does not call a vendor.
+    rendered into the system message, then message text is redacted, then a blocked topic
+    returns 400 policy_violation. An eligible cache lookup runs before the provider. A hit
+    replays the stored completion and does not call a vendor. A JSON schema is repaired once.
 
     Used by: the gateway app, through the router included from gateway.app. Caddy sends /v1/* to
     this process.
     Changing this: changes the public completion contract. A tiny rpm returns 429 rate_limit_exceeded.
-    A tiny budget returns 429 budget_exceeded. A missing named prompt is 400 prompt_not_found
+    A tiny budget returns 429 budget_exceeded. A blocked topic returns 400 policy_violation and
+    does not call a provider or write the cache. A missing named prompt is 400 prompt_not_found
     and does not call a provider. All providers unconfigured and none failed is 503
     provider_not_configured. Any skip, retry exhaustion, or open breaker makes the final
-    503 providers_unavailable. The trace insert stays off this path.
-    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py tests/test_cache.py`.
+    503 providers_unavailable. The trace stores redacted messages. The trace insert stays off this path.
+    Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py tests/test_cache.py tests/test_judge.py`.
     """
     team, auth_error = await authenticate(request.headers.get("authorization"))
     if auth_error == "missing_api_key":
@@ -841,10 +1027,10 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         draft.error_type = "invalid_json"
         await emit_trace(draft)
         return error_response(400, "Request body must be JSON", "invalid_request_error", "invalid_json")
-    take_messages(draft, body)
     invalid = _validate(body)
     if invalid is not None:
         draft.requested_model = str(body.get("model") or "") if isinstance(body, dict) else ""
+        _record_messages(draft, body)
         draft.error_type = _error_code(invalid)
         await emit_trace(draft)
         return invalid
@@ -853,10 +1039,22 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     draft.requested_model = requested
     prompt_error = await apply_prompt(body, team, request.headers.get("x-tomato-prompt"))
     if prompt_error is not None:
+        _record_messages(draft, body)
         draft.error_type = _error_code(prompt_error)
         await emit_trace(draft)
         return prompt_error
     stream = bool(body.get("stream"))
+    _record_messages(draft, body)
+    if topic_blocked(body.get("messages"), team.blocked_topics):
+        draft.status = "error"
+        draft.error_type = "policy_violation"
+        await emit_trace(draft)
+        return error_response(
+            400,
+            "Request blocked by team policy",
+            "policy_violation",
+            "policy_violation",
+        )
     providers = load_providers()
     names = [provider.name for provider in providers]
     chaos = chaos_target(request.headers.get("x-tomato-chaos"), set(names))

@@ -1,5 +1,5 @@
 # Only public listener. /healthz and /v1 go to the gateway.
-# /api/eval, /admin, and /dashboard go to control.
+# /api/eval, /api/prompts, /admin, and /dashboard go to control.
 # HTTP_PORT and HTTPS_PORT default to 80 and 443.
 {
 	admin off
@@ -20,6 +20,11 @@
 	}
 
 	handle /api/eval/* {
+		reverse_proxy {$CONTROL_HOST:control}:{$CONTROL_PORT:8081}
+	}
+
+	@prompts path /api/prompts /api/prompts/*
+	handle @prompts {
 		reverse_proxy {$CONTROL_HOST:control}:{$CONTROL_PORT:8081}
 	}
 

@@ -53,13 +53,29 @@ def _inr(value: object) -> str:
     return format(Decimal(str(value if value is not None else 0)), "f")
 
 
+def _messages(value: object) -> object:
+    """Return stored messages as a Python value. A JSON string is decoded.
+
+    Used by: _load for each recent row. The HTML table does not print message bodies.
+    Changing this: hides the redacted request text from the dashboard JSON. The judge reads
+    that text from the public origin.
+    Test: `uv run pytest tests/test_judge.py::test_pii_is_absent_from_the_recorded_body tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    """
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
 def _load(hours: int) -> dict[str, object]:
     """Query latency, error rate, spend, cache hit rate, and recent rows for the window.
 
-    Used by: dashboard, through a worker thread.
+    Used by: dashboard, through a worker thread. Each recent row includes the stored messages.
     Changing this: mixes teams, counts errors as success, or reads Redis instead of Postgres.
     p50 and p95 use successful rows only. Hit rate is hits divided by every row in the window.
-    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
+    Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert tests/test_judge.py::test_pii_is_absent_from_the_recorded_body`.
     """
     window = min(168, max(1, hours))
     with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as conn:
@@ -106,7 +122,7 @@ def _load(hours: int) -> dict[str, object]:
                 t.request_id::text, t.team_id::text, teams.name, t.provider,
                 t.requested_model, t.outbound_model, t.prompt_tokens, t.completion_tokens,
                 t.inr, t.usage_source, t.latency_ms, t.ttft_ms, t.cache_hit, t.status,
-                t.error_type
+                t.error_type, t.messages
             FROM traces AS t
             JOIN teams ON teams.id = t.team_id
             WHERE t.created_at >= now() - (%s * interval '1 hour')
@@ -151,6 +167,7 @@ def _load(hours: int) -> dict[str, object]:
                 "cache_hit": bool(row[12]),
                 "status": row[13],
                 "error_type": row[14],
+                "messages": _messages(row[15]),
             }
             for row in recent
         ],
@@ -171,8 +188,8 @@ def _page(data: dict[str, Any]) -> str:
     """Render the dashboard as one HTML page with a table and a JSON block.
 
     Used by: the GET /dashboard route.
-    Changing this: hides latency, error rate, spend, or the recent call. The JSON block is
-    the same object the tables show.
+    Changing this: hides latency, error rate, spend, or the recent call. The JSON block includes
+    recent messages. The HTML table does not print those bodies.
     Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
     """
     p50 = data["latency_p50_ms"]
