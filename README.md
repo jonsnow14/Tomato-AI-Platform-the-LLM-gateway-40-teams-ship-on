@@ -2,17 +2,25 @@
 
 Internal LLM gateway for Tomato's product teams. One OpenAI-compatible API in front of xAI, Groq, Sarvam, and OpenAI.
 
+**Live deployment:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) · [Health check](https://tomato-ai-platform-one.vercel.app/healthz)
+
+As of 27 December 2026, the deployment serves health checks and creates teams, and its database and Redis storage are connected. No live model-provider key is configured on Render yet, so normal chat requests currently return HTTP 503.
+
 ## Table of contents
 
 1. [How to clone the repo](#how-to-clone-the-repo)
 2. [Problem statement](#problem-statement)
 3. [Solution approach](#solution-approach)
 4. [Run](#run)
+5. [Feature status](#feature-status)
+6. [Test logins](#test-logins)
+7. [AI usage log](#ai-usage-log)
+8. [Project submission checklist](#project-submission-checklist)
 
 ## How to clone the repo
 
 ```bash
-git clone https://github.com/jonsnow14/Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on.git
+git clone --branch dev https://github.com/jonsnow14/Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on.git
 cd Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on
 ```
 
@@ -20,6 +28,8 @@ The design docs are in `docs/`:
 
 - [Roadmap](docs/roadmap.md) — build order, phases, and the judge contract
 - [Architecture](docs/ARCHITECTURE.md) — services, data flow, and diagrams
+
+The implementation is currently on the `dev` branch. The repository's default `main` branch has not yet been updated with this implementation.
 
 ## Problem statement
 
@@ -31,7 +41,7 @@ The full brief is in [docs/contest-description.md](docs/contest-description.md).
 
 ## Solution approach
 
-Teams call `POST /v1/chat/completions` with a team bearer key. Caddy is the only public listener. The gateway routes by a team policy (`cheapest`, `fastest`, or `best_quality`), retries the chosen provider, then falls back to the next one with a model id that provider actually lists. A circuit breaker in Redis stops a dead vendor from being called on every request. A chaos header forces that path for one call so the outage behaviour can be tested.
+Teams call `POST /v1/chat/completions` with a team bearer key. Vercel is the public front door for the current deployment. In the alternative Docker Compose deployment, Caddy is the only public listener. The gateway routes by a team policy (`cheapest`, `fastest`, or `best_quality`), retries the chosen provider, then falls back to the next one with a model id that provider actually lists. A circuit breaker in Redis stops a dead vendor from being called on every request. A chaos header forces that path for one call so the outage behaviour can be tested.
 
 Redis holds API-key snapshots, the per-key rate limit, team budgets, and in-flight holds. Postgres holds teams, prompts, traces, and the semantic cache. A trace worker writes those rows after the response, so a slow database cannot stall a completion. Guardrails redact phone, email, Aadhaar, and PAN before the vendor call and before anything is logged. The refund agent keeps a request-scoped map from a placeholder such as `[PHONE_1]` back to the raw value, and it uses that map only when it runs `search_orders`.
 
@@ -41,7 +51,7 @@ The build schedule and the exact judge contract are in the [roadmap](docs/roadma
 
 ### Render deployment without a payment card
 
-The chosen public deployment uses one **Render Free** web service, **Neon Free** Postgres 16 with pgvector, **Upstash Free** Redis, and **Vercel Hobby**. The VM instructions below remain available for the alternative Docker Compose deployment. The public Vercel URL has not been deployed yet.
+The chosen public deployment uses one **Render Free** web service, **Neon Free** Postgres 16 with pgvector, **Upstash Free** Redis, and **Vercel Hobby**. The VM instructions below remain available for the alternative Docker Compose deployment. The current public URL is [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/), which forwards requests to the Render service at [https://tomato-ai-platform-m23m.onrender.com](https://tomato-ai-platform-m23m.onrender.com). Render, Neon, and Upstash are in Singapore. Render's `PUBLIC_ORIGIN` is set to the Vercel URL, and automatic deployment from Git is disabled, so later code changes require a manual Render deployment.
 
 `render.yaml` defines one free web service built from `Dockerfile.render`. A single process serves the gateway, control plane, and authenticated refund agent, and runs the trace worker and eval runner. It listens on the `PORT` supplied by Render. FastEmbed is retained. Workers process existing work at startup and wake when new traces or evaluations arrive; they do not poll the databases while idle.
 
@@ -62,6 +72,8 @@ Render Free does not provide SSH. Call the refund agent through Vercel with `POS
 
 Render sleeps after 15 minutes without inbound traffic. The first request afterward can take about a minute to wake the service. No local computer needs to remain running. Neon and Upstash retain the application data across Render restarts. To back up Neon, run `pg_dump` against its direct connection string and store the dump privately.
 
+
+### Alternative Docker Compose deployment on a VM
 
 The public origin, `PUBLIC_ORIGIN`, is the Vercel project's `https://….vercel.app` URL. The Docker Compose stack runs on a free always-on VM, and Vercel rewrites public requests to that VM. On the VM, Caddy is the only process that publishes ports, and it publishes 80 and 443. `/healthz` and `/v1/*` go to the gateway. `/api/eval/*`, `/api/prompts`, `/admin`, and `/dashboard` go to the control plane.
 
@@ -229,3 +241,60 @@ uv run python -m mcp_spend
 ```
 
 Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
+
+## Feature status
+
+"Implemented" means the code exists in this repository. The full local test suite passed 171 tests during preparation of the Render deployment. Live checks below refer to the public Vercel URL on 27 December 2026.
+
+| Requirement | Status |
+| --- | --- |
+| M1 Gateway | Implemented: chat completions, SSE streaming, tool calls, and per-team keys. Live team creation works. Live chat returns 503 until a provider key is added. At least two real providers are required. |
+| M2 Routing and resilience | Implemented: routing policies, retries, fallback, circuit breaker, and `X-Tomato-Chaos`. Live fallback between two real providers is not verified. |
+| M3 Budgets and rate limits | Implemented: token and rupee budgets, per-key request limits, and usage accounting. Not yet verified with live model traffic. |
+| M4 Semantic cache | Implemented with FastEmbed and pgvector, team isolation, configurable threshold and TTL. Not yet verified on the public deployment. |
+| M5 Guardrails | Implemented: PII redaction, blocked topics, and JSON-schema validation with one repair retry. Not yet verified on the public deployment. |
+| M6 Prompt registry and evals | Implemented: versioned prompts, datasets, comparison runs, and promotion. Verified locally in the combined service; not yet verified publicly. |
+| M7 Observability | Implemented: asynchronous traces and dashboard. A public chat request without a configured provider stored an error trace in Neon. |
+| M8 Reference agent | Implemented refund agent. Public endpoint requires authentication. Verified locally with a mock provider; not yet verified publicly. |
+| G1 Admin UI | Implemented and protected by authentication. |
+| G2 Load test | Implemented; recorded gateway overhead p95 was 980.69 ms, missing the target of under 50 ms. Optimization is deferred. |
+| G3 Shadow traffic | Implemented; disabled by default to avoid extra model calls. |
+| Bonus: MCP | Implemented as a private stdio server with `top_spend`. Not exposed by the public deployment. |
+| Bonus: A/B routing | Not implemented. |
+| Bonus: Hindi PII detection | Not implemented. |
+
+## Test logins
+
+- Create a temporary team and API key with `POST https://tomato-ai-platform-one.vercel.app/api/eval/team` and JSON body `{}`. Use the returned key as `Authorization: Bearer <key>` for chat requests. Team creation is rate-limited.
+- For the browser admin page, use username `admin` and the value of `TOMATO_ADMIN_TOKEN` stored in Render's environment settings.
+- For judge verification, send `X-Tomato-Judge-Token` with the value of `TOMATO_JUDGE_TOKEN` from Render. This gives access to prompts, evaluations, the dashboard, and the refund agent, and uses the private deterministic mock for model calls.
+- No passwords or tokens are published here. The project owner must share judge access through a private channel approved for the contest.
+
+## AI usage log
+
+| Work | Performed by |
+| --- | --- |
+| Code generation and implementation | AI |
+| Architecture, roadmap, and engineering logic design | Human |
+| Testing and deployment | Human |
+
+## Project submission checklist
+
+Based on [docs/contest-description.md](docs/contest-description.md). Status as of 27 December 2026. The contest portal deadline recorded during review was **27 December 2026, 23:59 IST**; another AccioJob rules page listed 26 December, so confirm the deadline on the portal.
+
+- [ ] **Public GitHub repository:** the repository is currently not accessible anonymously. Make it public only after reviewing the secret scan.
+- [ ] **Default branch:** the implementation is on `dev`; `main` is still the default and contains only the initial README. Update `main` or change the default branch so judges see the project.
+- [x] **Development history:** Git contains commits from 22 through 27 December 2026.
+- [x] **Secret scan:** a pattern scan of the working tree and Git history found no real provider keys or cloud credentials. Remaining matches were local development values, test fixtures, or dependency lockfile hashes. Recheck before making the repository public.
+- [x] **Live HTTPS link:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) and its `/healthz` endpoint respond without login.
+- [ ] **Live model providers:** add keys for at least two real providers that cannot incur charges, then redeploy Render. The planned zero-cost setup currently specifies only Groq.
+- [ ] **End-to-end live verification:** verify chat, streaming, tools, fallback, cache, guardrails, evaluations, dashboard, and refunds through the public URL.
+- [ ] **Judge access:** provide judges with the verification credentials privately.
+- [x] **README setup and configuration:** includes setup instructions and [.env.example](.env.example).
+- [x] **README feature status and test logins:** included above without publishing credentials.
+- [ ] **AI usage log:** started above; complete the record for earlier development.
+- [ ] **Architecture document:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) contains diagrams and the data model. Review it to collect the trade-offs and reflect the current Render deployment; optionally add a copy at the repository root.
+- [x] **API contract:** the code implements `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`, and `X-Tomato-Chaos`.
+- [ ] **Load-test target:** G2 remains above the 50 ms p95 target.
+- [ ] **Submission form:** submit the repository URL, live URL, and a summary of up to 600 characters describing what was built, how it was built, and next steps. Check the signed-in contest brief for any client change request first.
+- [ ] **AI walkthrough:** after submission, complete the proctored walkthrough within the time given by the portal.
