@@ -41,8 +41,8 @@ Tomato is a multi-tenant OpenAI-compatible LLM gateway, control plane, evaluatio
 +-------------------+   +---------------------+   +--------------------+   +-------------+
 | Upstash Redis     |   | Neon Postgres 16    |   | LLM Providers      |   | Local Mock  |
 | - Key snapshots   |   | + pgvector          |   | - Sarvam (live)    |   | (judge/demo |
-| - RPM & budgets   |   | - teams, api_keys   |   | - Groq / Gemini    |   |  mode only) |
-| - Budget holds    |   | - traces, shadow    |   | - xAI / OpenAI     |   +-------------+
+| - RPM & budgets   |   | - teams, api_keys   |   | - Gemini (live)    |   |  mode only) |
+| - Budget holds    |   | - traces, shadow    |   | - Groq/xAI/OpenAI  |   +-------------+
 | - Circuit breaker |   | - prompts, evals    |   +--------------------+
 | - Trace stream    |   | - cache_entries     |
 +-------------------+   | - orders            |
@@ -56,7 +56,7 @@ An alternative multi-container Docker Compose deployment (Caddy + separate gatew
 1. **Authentication:** Bearer `tomato_...` key is hashed (SHA-256) and resolved from the Redis snapshot (falling back to Postgres on miss).
 2. **Guardrails (pre-provider):** Blocked topics return HTTP 400 `policy_violation`. Email, PAN, Aadhaar, and Indian phone numbers are redacted one-way to `[EMAIL]`, `[PAN]`, `[AADHAAR]`, `[PHONE]`.
 3. **Rate limit & budget hold:** Atomic Redis Lua scripts enforce per-key RPM and reserve estimated INR + token cost for the request. Exceeding either returns HTTP 429 before any provider call.
-4. **Semantic cache lookup:** Cache-eligible non-tool requests embed the prompt locally with FastEmbed (`BAAI/bge-small-en-v1.5`, 384-dim) and query `cache_entries` in pgvector, scoped strictly by `team_id`, `policy_key`, `system_hash`, `schema_hash`, and `expires_at > now()`.
+4. **Semantic cache lookup:** Cache-eligible non-tool requests embed the prompt locally with FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`, 384-dim) and query `cache_entries` in pgvector, scoped strictly by `team_id`, `policy_key`, `system_hash`, `schema_hash`, and `expires_at > now()`.
 5. **Routing, retries & circuit breaker:** Providers are ordered by team policy (`cheapest`, `fastest`, `best_quality`), with explicit known model IDs pinned to their provider. `X-Tomato-Chaos: fail-provider=<name>` skips a provider without tripping its breaker. Retries handle 429 (honoring `Retry-After`), 5xx, and timeouts; upstream 401/403 credential or credit errors fail over immediately to the next configured provider and record a breaker failure, while client 4xx errors (`400`, `422`, etc.) are returned directly.
 6. **JSON schema validation:** When `response_format` specifies a JSON schema, invalid responses trigger at most one repair retry on the same provider/model.
 7. **Settlement & async trace:** Actual provider token usage settles the Redis hold; the redacted trace and cache payload are enqueued to the Redis stream so Postgres writes stay off the hot path.
@@ -88,7 +88,7 @@ An alternative multi-container Docker Compose deployment (Caddy + separate gatew
 | **Deployment topology** | Single-process Render Free service (`scripts/render_app.py`) behind Vercel Hobby rewrites, with Docker Compose as a local/VM alternative. | Eliminates inter-service network hops and runs within free-tier memory limits without a payment card, at the cost of cold starts on Render Free and shared process fate. |
 | **Budget & RPM enforcement** | Atomic Redis Lua holds before provider calls, settled from provider usage afterward. | Keeps the hot path fast and prevents concurrent overspend without locking Postgres rows; requires TTL-based hold expiry if a process crashes mid-request. |
 | **Observability pipeline** | Asynchronous Redis Stream -> background trace worker -> Postgres. | Prevents slow database writes from stalling streaming responses; under extreme bursts, a short enqueue timeout can drop traces unless tuned (see [performance documentation](docs/performance-improvement.md)). |
-| **Semantic cache embeddings** | Local FastEmbed (`BAAI/bge-small-en-v1.5`) + pgvector HNSW. | Zero per-lookup external API cost and no data sent to third-party embedding vendors; uses ~150 MB RAM and ~15–20 ms CPU per lookup. |
+| **Semantic cache embeddings** | Local FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`) + pgvector HNSW. | Zero per-lookup external API cost and no data sent to third-party embedding vendors; uses ~150 MB RAM and ~15–20 ms CPU per lookup. |
 | **PII redaction** | One-way regex redaction in the gateway; reversible request-scoped token map (`[PHONE_1]`) only inside the refund agent. | Guarantees raw phone/email/Aadhaar/PAN never reach LLM vendors or trace storage while still letting the refund agent look up orders by phone. |
 | **Judge & MCP access** | Dedicated read-only `judge` Basic auth (default-deny allowlist + response sanitizer) covering `/admin`, `/dashboard`, `/mcp`, and `/api/eval/mcp`, plus an isolated mock demo. | Lets judges inspect real dashboards and call the live `top_spend` MCP tool without exposing admin write privileges, secrets, or uncontrolled live LLM spend. |
 | **Upstream 401/403 handling** | Treated as provider-level failure (immediate fallback + breaker failure) while `400`/`422` remain final client errors. | Prevents an invalid key or exhausted vendor credit balance from breaking multi-provider availability while preserving accurate client error reporting. |

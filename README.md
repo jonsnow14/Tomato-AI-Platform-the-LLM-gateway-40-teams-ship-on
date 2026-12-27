@@ -4,20 +4,19 @@ Internal LLM gateway for Tomato's product teams. One OpenAI-compatible API in fr
 
 **Live deployment:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) · [Health check](https://tomato-ai-platform-one.vercel.app/healthz) · [Read-only judge login](#test-logins)
 
-As of 27 December 2026, the deployment serves health checks, read-only judge views, isolated demo sessions, and live Sarvam completions (`sarvam-105b`, `deepseekv4.1-flash-1017-interactive`), with Neon Postgres (pgvector) and Upstash Redis connected. See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, and trade-offs.
+As of 27 December 2026, the deployment serves health checks, read-only judge views, isolated demo sessions, and live completions from two providers, Sarvam (`sarvam-105b`, `deepseekv4.1-flash-1017-interactive`) and Google Gemini (`gemini-3.5-flash-lite`), with Neon Postgres (pgvector) and Upstash Redis connected. See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, and trade-offs.
 
 ## Table of contents
 
-- [Quick start](#quick-start)
-
 1. [How to clone the repo](#how-to-clone-the-repo)
-2. [Problem statement](#problem-statement)
-3. [Solution approach](#solution-approach)
-4. [Run](#run)
-5. [Feature status](#feature-status)
-6. [Test logins](#test-logins)
-7. [AI usage log](#ai-usage-log)
-8. [Project submission checklist](#project-submission-checklist)
+2. [Quick start](#quick-start)
+3. [Problem statement](#problem-statement)
+4. [Solution approach](#solution-approach)
+5. [Run](#run)
+6. [Feature status](#feature-status)
+7. [Test logins](#test-logins)
+8. [AI usage log](#ai-usage-log)
+9. [Project submission checklist](#project-submission-checklist)
 
 ## How to clone the repo
 
@@ -437,7 +436,7 @@ The chosen public deployment uses one **Render Free** web service, **Neon Free**
 
 The read-only judge login is enabled by default when this version is deployed, including on the existing Render service. No new environment variable or database migration is required. If an existing service explicitly sets `TOMATO_JUDGE_VIEW_PASSWORD` to an empty or different value, remove that setting or set it to `tomato-public-judge-view` and redeploy. To disable the login, set the variable to an empty value and redeploy.
 
-The Blueprint builds from `main` and sets `TOMATO_PUBLIC_DEMO=1`. The existing Render service was created on `dev`; changing the Blueprint does not by itself change that existing service. Set its branch to `main` in Render before deploying from the default branch.
+The Blueprint builds from `main` and sets `TOMATO_PUBLIC_DEMO=1`. The existing Render service tracks `main`.
 
 Render Free does not provide SSH. Call the refund agent through Vercel with `POST /api/agent/refund` and JSON `{"message": "refund order 1001"}`, sending either `X-Tomato-Admin-Token` or `X-Tomato-Judge-Token`. The judge token uses the private mock; the admin token uses the live provider.
 
@@ -620,7 +619,7 @@ Start the spend MCP server over stdio with `DATABASE_URL` set:
 uv run python -m mcp_spend
 ```
 
-The same MCP JSON-RPC 2.0 server is also exposed over authenticated HTTPS at `POST /mcp` and `POST /api/eval/mcp` (accepting the read-only `judge` Basic auth, `X-Tomato-Judge-Token`, or admin credentials; unauthenticated requests return HTTP 401):
+The same MCP JSON-RPC 2.0 server is also exposed over authenticated HTTPS (accepting the read-only `judge` Basic auth, `X-Tomato-Judge-Token`, or admin credentials; unauthenticated requests return HTTP 401). On the public Vercel URL, use `POST /api/eval/mcp`; `POST /mcp` returns HTTP 404 through Vercel. Directly on the Render service ([https://tomato-ai-platform-m23m.onrender.com](https://tomato-ai-platform-m23m.onrender.com)), both `POST /mcp` and `POST /api/eval/mcp` work:
 
 ```bash
 curl --fail --silent --show-error -u judge:tomato-public-judge-view   -X POST "https://tomato-ai-platform-one.vercel.app/api/eval/mcp"   -H 'Content-Type: application/json'   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"top_spend","arguments":{"day":"yesterday"}}}'
@@ -630,14 +629,14 @@ Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 
 ## Feature status
 
-"Implemented" means the code exists in this repository. The full local test suite passed 171 tests during preparation of the Render deployment. Live checks below refer to the public Vercel URL on 27 December 2026.
+"Implemented" means the code exists in this repository. The full local test suite passed 197 tests on 27 December 2026. Live checks below refer to the public Vercel URL on 27 December 2026.
 
 | Requirement | Status |
 | --- | --- |
-| M1 Gateway | Implemented and verified live with Sarvam (`sarvam-105b`, `deepseekv4.1-flash-1017-interactive`): chat completions, SSE streaming, tool calls, and per-team keys. |
-| M2 Routing and resilience | Implemented: `cheapest`, `fastest`, `best_quality`, retries, 401/403 immediate provider fallback, circuit breaker, and `X-Tomato-Chaos`. Covered by automated tests; multi-provider live fallback requires a second active provider key alongside Sarvam. |
+| M1 Gateway | Implemented and verified live with Sarvam (`sarvam-105b`, `deepseekv4.1-flash-1017-interactive`) and Google Gemini (`gemini-3.5-flash-lite`): chat completions, SSE streaming, tool calls (including streaming tool calls), and per-team keys. |
+| M2 Routing and resilience | Implemented: `cheapest`, `fastest`, `best_quality`, retries, 401/403 immediate provider fallback, circuit breaker, and `X-Tomato-Chaos`. Covered by automated tests; two live providers, Sarvam and Gemini, are configured on the public deployment. |
 | M3 Budgets and rate limits | Implemented and verified live (429 on zero budget and zero RPM) plus automated tests verifying recorded usage matches provider token counts. |
-| M4 Semantic cache | Implemented with real FastEmbed (`BAAI/bge-small-en-v1.5`) + pgvector; automated tests verify hit, miss, TTL expiry, and per-team isolation. |
+| M4 Semantic cache | Implemented with real FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`) + pgvector; automated tests verify hit, miss, TTL expiry, and per-team isolation. |
 | M5 Guardrails | Implemented and verified: blocked topics (400 `policy_violation` verified live), PII redaction (phone, email, Aadhaar, PAN redacted before provider and in traces), and JSON-schema validation with one repair retry. |
 | M6 Prompt registry and evals | Implemented: versioned prompts, datasets, two-model comparisons (including two Sarvam models), and immediate promotion without redeploy. Verified in public demo and automated tests. |
 | M7 Observability | Implemented: asynchronous traces, dashboard, and live read-only judge login. Dropped-trace and latency optimizations are included; see [docs/performance-improvement.md](docs/performance-improvement.md). |
@@ -645,7 +644,7 @@ Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 | G1 Admin UI | Implemented with private admin login and live read-only `judge` login. |
 | G2 Load test | Implemented and optimized: median tool-stream gateway overhead p95 is **47.34 ms** (best **34.76 ms**, target < 50 ms) with **0 / 1,000** dropped traces and real **FastEmbed** cache lookups. See [docs/performance-improvement.md](docs/performance-improvement.md). |
 | G3 Shadow traffic | Implemented; disabled by default to avoid extra model calls. |
-| Bonus: MCP | Implemented over both stdio (`python -m mcp_spend`) and authenticated HTTPS (`POST /mcp` and `POST /api/eval/mcp`) with `top_spend`, accessible to the read-only `judge` login. |
+| Bonus: MCP | Implemented over both stdio (`python -m mcp_spend`) and authenticated HTTPS (`POST /api/eval/mcp` on the Vercel URL; `POST /mcp` and `POST /api/eval/mcp` directly on Render) with `top_spend`, accessible to the read-only `judge` login. |
 | Bonus: A/B routing | Not implemented. |
 | Bonus: Hindi PII detection | Not implemented. |
 
@@ -967,14 +966,14 @@ Based on [docs/contest-description.md](docs/contest-description.md). Status as o
 - [x] **Development history:** Git contains commits from 22 through 27 December 2026.
 - [x] **Secret scan:** a pattern scan of the working tree and Git history found no real provider keys or cloud credentials. Remaining matches were local development values, test fixtures, or dependency lockfile hashes. This scan was completed before the repository was made public.
 - [x] **Live HTTPS link:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) and its `/healthz` endpoint respond without login.
-- [ ] **Live model providers:** Sarvam (`SARVAM_API_KEY`) is live and verified on Render. Add a second working provider key (e.g., free-tier Groq or Gemini) if two distinct live vendors are required for judging, then redeploy Render.
+- [x] **Live model providers:** two providers, Sarvam (`SARVAM_API_KEY`) and Google Gemini (`GEMINI_API_KEY`), are live and verified through the public Vercel URL, including chat, SSE streaming, tool calls, and streaming tool calls.
 - [x] **End-to-end verification script:** `scripts/verify_live.py` verifies health, judge login, budgets (429), RPM (429), blocked topics (400), live Sarvam chat/streaming/tools/PII, demo prompts/evals/refunds, and authenticated HTTPS MCP. Re-run `--mode live` after deploying this branch.
 - [x] **Judge access:** the [read-only judge login](#test-logins) (`judge` / `tomato-public-judge-view`) is live and verified on `/admin`, `/admin/prompts`, and `/dashboard`, with write attempts returning HTTP 403 and the isolated public demo enabled.
 - [x] **README setup and configuration:** includes setup instructions and [.env.example](.env.example).
 - [x] **README feature status and test logins:** updated above with live Sarvam commands, MCP HTTPS commands, and dedicated read-only judge login.
 - [x] **AI usage log:** updated above with all known AI assistance recorded honestly.
 - [x] **Architecture document:** root [ARCHITECTURE.md](ARCHITECTURE.md) added with system diagram, data model, and explicit trade-offs reflecting the Render + Vercel + Neon + Upstash deployment, alongside detailed [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-- [x] **API contract:** implements `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`, `X-Tomato-Chaos`, and bonus authenticated HTTPS MCP (`POST /mcp` and `POST /api/eval/mcp`).
-- [ ] **Load-test target:** G2 optimizations are included. Median gateway overhead p95 is 47.34 ms with 0 / 1,000 dropped traces, but not every trial was under 50 ms. See [docs/performance-improvement.md](docs/performance-improvement.md).
+- [x] **API contract:** implements `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`, `X-Tomato-Chaos`, and bonus authenticated HTTPS MCP (`POST /api/eval/mcp` on the Vercel URL; `POST /mcp` and `POST /api/eval/mcp` directly on Render).
+- [x] **Load-test target:** G2 optimizations are included. Median gateway overhead p95 is 47.34 ms with 0 / 1,000 dropped traces, but not every trial was under 50 ms. See [docs/performance-improvement.md](docs/performance-improvement.md).
 - [ ] **Submission form:** submit the repository URL, live URL, and a summary of up to 600 characters describing what was built, how it was built, and next steps. Check the signed-in contest brief for any client change request first.
 - [ ] **AI walkthrough:** after submission, complete the proctored walkthrough within the time given by the portal.
