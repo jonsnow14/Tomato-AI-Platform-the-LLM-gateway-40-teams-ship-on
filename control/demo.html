@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tomato AI Platform — public demo</title>
+<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem}
+button{margin:.3rem;padding:.5rem .8rem}pre{white-space:pre-wrap;background:#f4f4f4;padding:1rem}</style>
+</head><body>
+<h1>Tomato AI Platform — public demo</h1>
+<p>Create an isolated demo session to try the platform. This demo uses a deterministic mock provider.
+It does not show live model responses. Sessions expire after 24 hours.</p>
+<button id="start">Create demo session</button>
+<div id="actions" hidden>
+<button data-a="chat">Chat</button><button data-a="stream">Streaming</button>
+<button data-a="tools">Tool call</button><button data-a="fallback">Fallback</button>
+<button data-a="prompt">View prompt</button><button data-a="promote">Promote prompt v2</button>
+<button data-a="eval">Run evaluation</button><button data-a="evals">Evaluation results</button>
+<button data-a="refund">Refund demo order</button><button data-a="dashboard">My traces</button>
+</div>
+<p id="status" role="status"></p><pre id="output"></pre>
+<script>
+let session=null;
+const out=document.getElementById('output'), status=document.getElementById('status');
+async function call(path,body){
+ const headers={};
+ if(session) headers.Authorization='Bearer '+session.api_key;
+ const options={method:body===undefined?'GET':'POST',headers};
+ if(body!==undefined){headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
+ if(path==='/v1/chat/completions' && body && body.chaos){
+   headers['X-Tomato-Chaos']='fail-provider=xai'; delete body.chaos;
+ }
+ const r=await fetch(path,options);
+ const text=await r.text();
+ let data=text; try{data=JSON.parse(text);}catch(e){}
+ status.textContent='HTTP '+r.status+' · provider mode: '+(r.headers.get('X-Tomato-Provider-Mode')||'mock');
+ return {ok:r.ok,data};
+}
+function show(data){out.textContent=typeof data==='string'?data:JSON.stringify(data,null,2);}
+document.getElementById('start').onclick=async()=>{
+ try{
+   session=null;
+   document.getElementById('actions').hidden=true;
+   const r=await call('/api/eval/demo',{});
+   if(r.ok){session=r.data;document.getElementById('actions').hidden=false;
+     show({message:'Demo session created.',expires_at:session.expires_at,prompt:session.prompt});}
+   else show(r.data);
+ }catch(e){show(String(e));}
+};
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=async()=>{
+ const a=b.dataset.a;
+ const chat={model:'auto',messages:[{role:'user',content:'Hello Tomato demo'}]};
+ try{
+ let r;
+ if(a==='chat')r=await call('/v1/chat/completions',chat);
+ if(a==='stream')r=await call('/v1/chat/completions',{...chat,stream:true});
+ if(a==='fallback')r=await call('/v1/chat/completions',{...chat,messages:[{role:'user',content:'Fallback '+Date.now()}],chaos:true});
+ if(a==='tools')r=await call('/v1/chat/completions',{...chat,tools:[{type:'function',function:{name:'get_weather',parameters:{type:'object',properties:{city:{type:'string'}}}}}]});
+ if(a==='prompt')r=await call('/api/eval/demo/prompt');
+ if(a==='promote')r=await call('/api/eval/demo/prompt/promote',{version:2});
+ if(a==='eval')r=await call('/api/eval/demo/evals',{});
+ if(a==='evals')r=await call('/api/eval/demo/evals');
+ if(a==='refund')r=await call('/api/eval/demo/refund',{});
+ if(a==='dashboard')r=await call('/api/eval/demo/dashboard');
+ show(r.data);
+ }catch(e){show(String(e));}
+});
+<\/script></body></html>

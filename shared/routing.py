@@ -15,9 +15,9 @@ from shared.providers import Provider
 
 POLICIES = ("cheapest", "fastest", "best_quality")
 # Cold start has no time-to-first-token samples. Groq is first.
-FASTEST_SEED = ("groq", "xai", "sarvam", "openai")
+FASTEST_SEED = ("groq", "xai", "sarvam", "openai", "gemini")
 # Until an eval run writes quality:rank, xAI leads and Groq is the fallback.
-QUALITY_SEED = ("xai", "groq", "sarvam", "openai")
+QUALITY_SEED = ("xai", "groq", "sarvam", "openai", "gemini")
 RETRY_JITTER_S = 0.1
 
 

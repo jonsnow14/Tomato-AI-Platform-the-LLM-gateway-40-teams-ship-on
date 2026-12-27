@@ -76,8 +76,11 @@ def test_combined_service_end_to_end(tmp_path: Path) -> None:
     port = free_port()
     origin = f"http://127.0.0.1:{port}"
     host = parsed.hostname or "127.0.0.1"
+    password = parsed.password or "local-test-password"
+    if password == "tomato":
+        password = "local-test-password"
     db_url = urlunparse(parsed._replace(
-        netloc=f"{parsed.username or 'tomato'}:local-test-password@{host}:{parsed.port}",
+        netloc=f"{parsed.username or 'tomato'}:{password}@{host}:{parsed.port}",
         path="/" + name,
     ))
     env = os.environ.copy()

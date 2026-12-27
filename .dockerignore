@@ -12,3 +12,5 @@ tests
 !README.md
 postgres-data
 redis-data
+
+.local-tomato/

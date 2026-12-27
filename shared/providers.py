@@ -122,7 +122,7 @@ def _load_providers() -> tuple[Provider, ...]:
     on purpose.
     Test: `uv run pytest tests/test_routing.py::test_prices_rank_cheapest_and_seeds_cover_the_other_policies tests/test_gateway_contract.py::test_hooks_create_a_key_and_list_providers`.
     """
-    return (
+    providers = (
         _spec(
             "xai",
             # Roadmap origin. XAI_BASE_URL overrides this, including https://api.grok.com/v1.
@@ -192,6 +192,21 @@ def _load_providers() -> tuple[Provider, ...]:
             ),
         ),
     )
+    if os.environ.get("GEMINI_API_KEY", "").strip() and not judge_mode.get():
+        providers += (
+            _spec(
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "GEMINI_API_KEY",
+                (ModelSpec("gemini-3.5-flash-lite", "0.30", "2.50", "usd"),),
+                (
+                    ("cheapest", "gemini-3.5-flash-lite"),
+                    ("fastest", "gemini-3.5-flash-lite"),
+                    ("best_quality", "gemini-3.5-flash-lite"),
+                ),
+            ),
+        )
+    return providers
 
 
 def provider_names() -> list[str]:

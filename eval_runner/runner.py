@@ -440,8 +440,10 @@ async def post_completion(
     """
     from shared.providers import judge_mode
 
+    from shared.demo import PREFIX
+
     headers = {"Authorization": f"Bearer {api_key}"}
-    if judge_mode.get():
+    if judge_mode.get() and not api_key.startswith(PREFIX):
         headers["X-Tomato-Judge-Token"] = os.environ.get("TOMATO_JUDGE_TOKEN", "")
     if prompt_header:
         headers["X-Tomato-Prompt"] = prompt_header
@@ -760,12 +762,19 @@ async def _finish(row: dict[str, object]) -> None:
     Test: `uv run pytest tests/test_prompts.py::test_eval_compares_versions_and_a_second_run_fits`.
     """
     run_id = str(row["id"])
+    temporary_key = None
     try:
         from shared.providers import judge_mode
 
-        if judge_mode.get() and not os.environ.get("TOMATO_JUDGE_TOKEN", ""):
+        temporary_key = await asyncio.to_thread(_demo_eval_key, run_id)
+        if temporary_key:
+            judge_mode.set(True)
+        elif judge_mode.get() and not os.environ.get("TOMATO_JUDGE_TOKEN", ""):
             raise RuntimeError("verification mode is disabled")
-        api_key, _team_id = await ensure_runner_key()
+        if temporary_key:
+            api_key = temporary_key
+        else:
+            api_key, _team_id = await ensure_runner_key()
         cases = await asyncio.to_thread(load_cases, str(row["dataset_id"]))
         scores = await score_cases(row, cases, api_key)
         comparison = aggregate(scores)
@@ -778,6 +787,42 @@ async def _finish(row: dict[str, object]) -> None:
         except Exception as exc:
             log.warning("eval run fail mark failed id=%s (%s)", run_id, exc.__class__.__name__)
         raise
+    finally:
+        if temporary_key:
+            await asyncio.to_thread(_revoke_demo_eval_key, temporary_key)
+
+
+def _demo_eval_key(run_id: str) -> str | None:
+    from shared import demo
+    from shared.keys import hash_key
+
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT demo_team_id::text FROM eval_runs WHERE id=%s::uuid", (run_id,)
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        key = demo.new_key()
+        conn.execute(
+            "INSERT INTO api_keys (id,team_id,key_hash,rpm) VALUES (%s,%s,%s,30)",
+            (uuid.uuid4(), row[0], hash_key(key)),
+        )
+        return key
+
+
+def _revoke_demo_eval_key(key: str) -> None:
+    from shared.keys import hash_key
+
+    digest = hash_key(key)
+    with _connect() as conn:
+        conn.execute("UPDATE api_keys SET revoked_at=now() WHERE key_hash=%s", (digest,))
+    from redis import Redis as SyncRedis
+
+    client = SyncRedis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2)
+    try:
+        client.delete("apikey:" + digest)
+    finally:
+        client.close()
 
 
 async def execute_run(run_id: str) -> dict[str, object]:

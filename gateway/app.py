@@ -1,5 +1,6 @@
 from gateway.chat import router as chat_router
 from gateway.judge import JudgeMode
+from gateway.demo import PublicDemo
 from shared.embed import load_embedder
 from shared.health import health_app
 from shared.ready import ping_redis
@@ -22,3 +23,4 @@ async def _probe() -> None:
 app = health_app("gateway", _probe)
 app.include_router(chat_router)
 app.add_middleware(JudgeMode)
+app.add_middleware(PublicDemo)

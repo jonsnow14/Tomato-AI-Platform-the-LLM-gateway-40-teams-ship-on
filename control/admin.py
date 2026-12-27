@@ -343,6 +343,13 @@ def _insert_key(team_id: str) -> str | None:
         return None
     plaintext = generate_key()
     with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=3) as conn:
+        isolated = conn.execute(
+            "SELECT 1 FROM demo_sessions WHERE team_id=%s", (team_id,)
+        ).fetchone()
+        if isolated:
+            from shared.demo import new_key
+
+            plaintext = new_key()
         conn.execute(
             """
             INSERT INTO api_keys (id, team_id, key_hash, rpm)

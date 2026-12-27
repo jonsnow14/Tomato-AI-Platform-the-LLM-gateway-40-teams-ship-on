@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free
     region: singapore
-    branch: dev
+    branch: main
     dockerfilePath: ./Dockerfile.render
     dockerContext: .
     healthCheckPath: /healthz
@@ -34,3 +34,7 @@ services:
         value: "10000"
       - key: USD_INR
         value: "84"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TOMATO_PUBLIC_DEMO
+        value: "1"

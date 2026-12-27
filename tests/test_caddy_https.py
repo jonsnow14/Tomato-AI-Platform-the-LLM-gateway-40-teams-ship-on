@@ -119,7 +119,7 @@ def test_compose_selects_vm_https_and_persists_certificates() -> None:
     compose = (ROOT / "docker-compose.yml").read_text()
     caddy = compose[compose.index("\n  caddy:\n") : compose.index("\nvolumes:\n")]
     assert compose.count("\n    ports:\n") == 1
-    assert '"80:80"' in caddy and '"443:443"' in caddy
+    assert '"${HTTP_PORT:-80}:80"' in caddy and '"${HTTPS_PORT:-443}:443"' in caddy
     version = re.search(r"image: caddy:(\d+)\.(\d+)\.(\d+)(?:-alpine)?", caddy)
     assert version is not None
     assert tuple(map(int, version.groups())) >= (2, 11, 3)

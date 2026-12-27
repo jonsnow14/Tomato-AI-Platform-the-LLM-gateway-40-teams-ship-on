@@ -14,8 +14,8 @@ def test_only_caddy_publishes_ports() -> None:
     """
     text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert text.count("\n    ports:\n") == 1
-    assert '"80:80"' in text
-    assert '"443:443"' in text
+    assert '"${HTTP_PORT:-80}:80"' in text
+    assert '"${HTTPS_PORT:-443}:443"' in text
     assert "8080:8080" not in text
     assert "8081:8081" not in text
     assert "5432:5432" not in text

@@ -1,12 +1,14 @@
 # Tomato AI Platform
 
-Internal LLM gateway for Tomato's product teams. One OpenAI-compatible API in front of xAI, Groq, Sarvam, and OpenAI.
+Internal LLM gateway for Tomato's product teams. One OpenAI-compatible API in front of xAI, Groq, Sarvam, OpenAI, and optional Google Gemini.
 
 **Live deployment:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) · [Health check](https://tomato-ai-platform-one.vercel.app/healthz)
 
 As of 27 December 2026, the deployment serves health checks and creates teams, and its database and Redis storage are connected. No live model-provider key is configured on Render yet, so normal chat requests currently return HTTP 503.
 
 ## Table of contents
+
+- [Quick start](#quick-start)
 
 1. [How to clone the repo](#how-to-clone-the-repo)
 2. [Problem statement](#problem-statement)
@@ -20,7 +22,7 @@ As of 27 December 2026, the deployment serves health checks and creates teams, a
 ## How to clone the repo
 
 ```bash
-git clone --branch dev https://github.com/jonsnow14/Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on.git
+git clone --branch main https://github.com/jonsnow14/Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on.git
 cd Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on
 ```
 
@@ -29,7 +31,369 @@ The design docs are in `docs/`:
 - [Roadmap](docs/roadmap.md) — build order, phases, and the judge contract
 - [Architecture](docs/ARCHITECTURE.md) — services, data flow, and diagrams
 
-The implementation is currently on the `dev` branch. The repository's default `main` branch has not yet been updated with this implementation.
+The default `main` branch contains the production implementation. Development takes place on `dev`.
+
+## Quick start
+
+This section takes you from a fresh clone to a working local application. You do not need an account with the project owner, a cloud account, or a model-provider key to try the features with the built-in mock provider. Mock responses are deterministic test responses and carry the header `X-Tomato-Provider-Mode: mock`. Add your own provider keys when you want real model responses.
+
+### Prerequisites
+
+- Git, curl, and Python 3.9 or later for the configuration and command-line examples.
+- A Bash terminal on Linux or macOS. On Windows, use WSL 2 with Docker Desktop integration.
+- **Docker option:** Docker Engine with Docker Compose v2 (`docker compose version`), or Docker Desktop.
+- **Native option, without Docker:** [uv](https://docs.astral.sh/uv/getting-started/installation/), PostgreSQL 16 or later including the server binaries (`initdb` and `pg_ctl`), the matching pgvector extension, and Redis 7 or later. uv installs the Python 3.12 version used by the application.
+- Internet access for the first download of dependencies and the FastEmbed model.
+
+The application creates and updates its database schema automatically at startup. No separate migration command or frontend build is required.
+
+### 1. Clone and configure
+
+```bash
+git clone --branch main https://github.com/jonsnow14/Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on.git
+cd Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on
+python3 scripts/init_local_env.py
+```
+
+The configuration command creates `.env`, readable only by your user. It generates a database password and two different random tokens: `TOMATO_ADMIN_TOKEN` for administration and `TOMATO_JUDGE_TOKEN` for verification with the mock provider. It enables authentication and the test endpoints, and leaves all model-provider keys empty. It does not overwrite an existing `.env`. Do not commit this file.
+
+### 2. Start the application
+
+Choose **one** of the following options.
+
+**Option A: Docker Compose**
+
+```bash
+docker compose up --build --wait
+export BASE_URL=http://localhost
+```
+
+This starts Postgres with pgvector, Redis, the gateway, the control plane, the trace worker, the evaluation runner, the refund agent, the mock provider, and Caddy. Caddy serves the application at `http://localhost`.
+
+If port 80 or 443 is already in use, use different host ports when creating the configuration. For a new checkout, replace the initialization command above with:
+
+```bash
+python3 scripts/init_local_env.py --http-port 18080 --https-port 18443
+```
+
+Then start Compose and set `export BASE_URL=http://localhost:18080`. If `.env` already exists, edit `HTTP_PORT`, `HTTPS_PORT`, and `PUBLIC_ORIGIN` in that file instead.
+
+**Option B: native processes without Docker**
+
+On Ubuntu 24.04, for example, install the database servers with:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y postgresql postgresql-contrib redis-server
+```
+
+Install the pgvector package matching your PostgreSQL server. On Ubuntu 24.04 with PostgreSQL 16:
+
+```bash
+sudo apt-get install -y postgresql-16-pgvector
+```
+
+On macOS with Homebrew, install `postgresql@16`, `pgvector`, and `redis`, and add PostgreSQL's `bin` directory to `PATH` if Homebrew requests it. You do not need to start system database services: the launcher creates its own private instances.
+
+Install uv if it is not already installed:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+If the installer adds uv to a directory that is not yet on your `PATH`, open a new terminal and return to the repository directory. Then install and run:
+
+```bash
+uv sync --frozen
+uv run --frozen python -m scripts.local_native
+```
+
+Leave that terminal running. The native launcher reads `.env`, stores its database data in `.local-tomato/`, and runs the combined application on `http://localhost:8080`. It uses ports 55432 for Postgres, 56379 for Redis, and 8092 for the private mock provider. Run it as a non-root user.
+
+In a second terminal, open the repository directory and set:
+
+```bash
+export BASE_URL=http://localhost:8080
+```
+
+The native launcher also accepts `--port`, `--postgres-port`, and `--redis-port` if those ports are occupied.
+
+### 3. Check startup and load your tokens
+
+Run the remaining commands from the repository root in the terminal where `BASE_URL` is set.
+
+```bash
+curl --fail --silent --show-error "$BASE_URL/healthz"
+```
+
+Wait until this returns `{"status":"ok","service":"gateway"}`. Then load the tokens without printing them:
+
+```bash
+tomato_env() {
+  python3 - "$1" <<'PY'
+import sys
+from pathlib import Path
+for line in Path(".env").read_text().splitlines():
+    name, sep, value = line.partition("=")
+    if sep and name.strip() == sys.argv[1]:
+        print(value.strip().strip("\"'"))
+        break
+PY
+}
+export TOMATO_ADMIN_TOKEN="$(tomato_env TOMATO_ADMIN_TOKEN)"
+export TOMATO_JUDGE_TOKEN="$(tomato_env TOMATO_JUDGE_TOKEN)"
+```
+
+Define a small helper for JSON requests:
+
+```bash
+tomato_json() {
+  python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+```
+
+### 4. Create a team and API keys
+
+Create a team as administrator:
+
+```bash
+TEAM_JSON=$(curl --fail --silent --show-error "$BASE_URL/admin/teams" \
+  -H "X-Tomato-Admin-Token: $TOMATO_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"quickstart","rpm":60,"budget_inr":100,"budget_tokens":100000,"policy":"best_quality","blocked_topics":[]}')
+export TEAM_ID=$(printf '%s' "$TEAM_JSON" | tomato_json team_id)
+export TOMATO_API_KEY=$(printf '%s' "$TEAM_JSON" | tomato_json api_key)
+unset TEAM_JSON
+```
+
+Create an additional key for the same team if needed:
+
+```bash
+export TOMATO_SECOND_KEY=$(curl --fail --silent --show-error "$BASE_URL/admin/teams/$TEAM_ID/keys" \
+  -H "X-Tomato-Admin-Token: $TOMATO_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' -d '{}' | tomato_json api_key)
+```
+
+You can also create a temporary test team through the enabled test endpoint:
+
+```bash
+export TOMATO_TEST_KEY=$(curl --fail --silent --show-error "$BASE_URL/api/eval/team" \
+  -H 'Content-Type: application/json' -d '{}' | tomato_json api_key)
+```
+
+API keys are returned only when created. The commands above save them in shell variables. To manage teams in a browser, open `$BASE_URL/admin` and sign in with username `admin` and your `TOMATO_ADMIN_TOKEN`. If you need to see that local token, run `tomato_env TOMATO_ADMIN_TOKEN` in a private terminal.
+
+### 5. Send chat, streaming, and tool requests
+
+The following requests use your locally generated judge token, so they work without provider keys. Remove the `X-Tomato-Judge-Token` header to use real providers after configuring them.
+
+```bash
+curl --fail --silent --show-error -i "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $TOMATO_API_KEY" \
+  -H "X-Tomato-Judge-Token: $TOMATO_JUDGE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello Tomato"}]}'
+```
+
+Repeat the same request to exercise the semantic cache. Streaming response:
+
+```bash
+curl --fail --silent --show-error -N "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $TOMATO_API_KEY" \
+  -H "X-Tomato-Judge-Token: $TOMATO_JUDGE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Stream a greeting"}]}'
+```
+
+The stream ends with `data: [DONE]`. Tool call:
+
+```bash
+curl --fail --silent --show-error "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $TOMATO_API_KEY" \
+  -H "X-Tomato-Judge-Token: $TOMATO_JUDGE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"What is the weather in Mumbai?"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}'
+```
+
+The gateway returns the tool call; your client is responsible for executing it. To test fallback, add `-H 'X-Tomato-Chaos: fail-provider=xai'` to a chat request. List the provider names accepted by that header with:
+
+```bash
+curl --fail --silent --show-error "$BASE_URL/api/eval/providers"
+```
+
+### 6. Create, use, and promote prompts
+
+```bash
+export PROMPT_NAME="quickstart-$(date +%s)"
+curl --fail --silent --show-error "$BASE_URL/api/prompts" \
+  -H "X-Tomato-Admin-Token: $TOMATO_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\":\"$PROMPT_NAME\",\"template\":\"Answer briefly: {{word}}\",\"status\":\"active\"}"
+
+curl --fail --silent --show-error "$BASE_URL/api/prompts/$PROMPT_NAME/versions" \
+  -H "X-Tomato-Admin-Token: $TOMATO_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"template":"Answer with one word: {{word}}"}'
+
+curl --fail --silent --show-error "$BASE_URL/api/prompts/$PROMPT_NAME/promote" \
+  -H "X-Tomato-Admin-Token: $TOMATO_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"version":2}'
+
+curl --fail --silent --show-error "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $TOMATO_API_KEY" \
+  -H "X-Tomato-Judge-Token: $TOMATO_JUDGE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"prompt\":{\"name\":\"$PROMPT_NAME\",\"version\":\"active\",\"variables\":{\"word\":\"pong\"}}}"
+```
+
+### 7. Run an evaluation
+
+```bash
+export DATASET_ID=$(curl --fail --silent --show-error "$BASE_URL/api/eval/datasets" \
+  -H "X-Tomato-Judge-Token: $TOMATO_JUDGE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"quickstart","cases":[{"variables":{"word":"pong"},"expected":"pong"}]}' | tomato_json id)
+
+export RUN_ID=$(curl --fail --silent --show-error "$BASE_URL/api/eval/runs" \
+  -H "X-Tomato-Judge-Token: $TOMATO_JUDGE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"dataset_id\":\"$DATASET_ID\",\"prompt\":\"$PROMPT_NAME\",\"version_a\":1,\"version_b\":2,\"model_a\":\"grok-4.7\",\"model_b\":\"openai/gpt-oss-20b\"}" | tomato_json id)
+
+python3 - <<'PY'
+import json, os, time, urllib.request
+url = os.environ["BASE_URL"] + "/api/eval/runs/" + os.environ["RUN_ID"]
+request = urllib.request.Request(url, headers={"X-Tomato-Judge-Token": os.environ["TOMATO_JUDGE_TOKEN"]})
+for _ in range(60):
+    with urllib.request.urlopen(request, timeout=10) as response:
+        result = json.load(response)
+    if result["status"] in ("done", "failed"):
+        print(json.dumps(result, indent=2))
+        raise SystemExit(0 if result["status"] == "done" else 1)
+    time.sleep(1)
+raise SystemExit("Evaluation did not finish within 60 seconds")
+PY
+```
+
+An evaluation created with the admin token uses live providers. An evaluation created with the judge token uses the mock provider.
+
+### 8. Run the refund agent and view traces
+
+With the native launcher:
+
+```bash
+curl --fail --silent --show-error "$BASE_URL/api/agent/refund" \
+  -H "X-Tomato-Judge-Token: $TOMATO_JUDGE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"Please refund order 1001"}'
+```
+
+With Docker Compose, the refund agent is private and is called inside its container. For a mock refund with either startup option, use the isolated public demo described below.
+
+Docker Compose live refund, after configuring a provider:
+
+```bash
+docker compose exec -T agent python -c 'import urllib.request; r=urllib.request.Request("http://127.0.0.1:8090/refund", data=b"{\"message\":\"Please refund order 1001\"}", headers={"Content-Type":"application/json"}); print(urllib.request.urlopen(r, timeout=60).read().decode())'
+```
+
+Open `$BASE_URL/dashboard` in your browser and sign in as `admin` with your admin token. Traces are written asynchronously and may take a moment to appear. You can also retrieve the dashboard with:
+
+```bash
+curl --fail --silent --show-error "$BASE_URL/dashboard" \
+  -H "X-Tomato-Admin-Token: $TOMATO_ADMIN_TOKEN" -o /tmp/tomato-dashboard.html
+```
+
+### 9. Try the isolated demo
+
+The local configuration also enables a restricted demo. Open `$BASE_URL/api/eval/demo` in a browser, or run:
+
+```bash
+export DEMO_KEY=$(curl --fail --silent --show-error "$BASE_URL/api/eval/demo" \
+  -X POST -H 'Content-Type: application/json' -d '{}' | tomato_json api_key)
+
+curl --fail --silent --show-error "$BASE_URL/api/eval/demo/refund" \
+  -H "Authorization: Bearer $DEMO_KEY" \
+  -H 'Content-Type: application/json' -d '{}'
+
+curl --fail --silent --show-error "$BASE_URL/api/eval/demo/dashboard" \
+  -H "Authorization: Bearer $DEMO_KEY"
+```
+
+### 10. Use real model providers
+
+Create your own keys for at least two providers to test fallback between real services. For a zero-cost setup, use a [Groq](https://console.groq.com/keys) account on its free plan and a [Google AI Studio](https://aistudio.google.com/apikey) project on the Gemini API free tier. Do not enable paid billing if you need to avoid charges. Free-tier limits and availability depend on the provider.
+
+Edit `.env` and set:
+
+```dotenv
+GROQ_API_KEY=your-groq-key
+GEMINI_API_KEY=your-gemini-key
+```
+
+Restart the application with `docker compose up -d --wait`, or stop and restart the native launcher. Send the chat requests again without `X-Tomato-Judge-Token`. Normal requests return HTTP 503 when no live provider is configured; they do not silently switch to mock responses.
+
+### 11. Run the tests
+
+Install uv as described in the native option, then run `uv sync --frozen`.
+
+Stop the application first. The full test suite starts its own mock provider on port 8092. Start only the native databases in one terminal (this requires the native database prerequisites even if you used Docker for the application):
+
+```bash
+uv run --frozen python -m scripts.local_native --databases-only
+```
+
+In another terminal, run the tests. You can also use any disposable Postgres database with pgvector and a Redis instance by setting `DATABASE_URL` and `REDIS_URL` and running `uv run --frozen pytest -q`.
+
+```bash
+uv run --frozen python - <<'PY'
+import os, subprocess, sys
+from urllib.parse import quote
+from scripts.local_native import ROOT, read_env
+
+env = os.environ.copy()
+config = read_env(ROOT / ".env")
+password = quote(config["POSTGRES_PASSWORD"], safe="")
+env["DATABASE_URL"] = f"postgresql://tomato:{password}@127.0.0.1:55432/postgres"
+env["REDIS_URL"] = "redis://127.0.0.1:56379/1"
+for name in ("TOMATO_ADMIN_TOKEN", "TOMATO_JUDGE_TOKEN", "TOMATO_PUBLIC_DEMO", "PUBLIC_ORIGIN"):
+    env.pop(name, None)
+env["CACHE_EMBED"] = "hash"
+raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", "-q"], cwd=ROOT, env=env))
+PY
+```
+
+Use a disposable local installation for tests. Some tests need additional local tools and may be skipped if those tools are unavailable. To run only the public judge checks against a running application, see [Verification checks](#verification-checks).
+
+### 12. Stop, restart, or remove local data
+
+Docker Compose:
+
+```bash
+docker compose logs --tail=100
+docker compose down
+```
+
+`docker compose down` keeps the database volumes. Start again with `docker compose up -d --wait`. To permanently delete this local Compose installation's data:
+
+```bash
+docker compose down --volumes
+```
+
+Native launcher: press **Ctrl+C** in its terminal. It stops the application, Postgres, and Redis and preserves `.local-tomato/`. Run the same start command to restart. To permanently delete native data, stop the launcher first and then run `rm -rf .local-tomato` from the repository root.
+
+Keep `.env` while retaining its database, because the database password is set when the database is first created.
+
+### Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Port already in use | Stop the conflicting service or choose other ports as described above. |
+| HTTP 401 | Check the team bearer key for chat, or the admin/judge header for management requests. Reload tokens in a new terminal. |
+| HTTP 503, `provider_not_configured` | Add provider keys and restart, or include your local judge token to use mock verification. |
+| HTTP 404 on test endpoints | Set `TOMATO_EVAL_HOOKS=1` and restart. |
+| Native startup reports a missing vector extension | Install pgvector for the same PostgreSQL version as the server used by the launcher. |
+| Native database or Redis startup fails | Read `.local-tomato/postgres.log` and `.local-tomato/redis.log`. |
+| Docker service is unhealthy | Run `docker compose ps` and `docker compose logs --tail=100`. |
 
 ## Problem statement
 
@@ -49,7 +413,10 @@ The build schedule and the exact judge contract are in the [roadmap](docs/roadma
 
 ## Run
 
-### Render deployment without a payment card
+For local evaluation, use the [Quick start](#quick-start). The current public deployment uses Render, Neon, Upstash, and Vercel. The Docker Compose VM deployment is an alternative and is not the current public backend.
+
+
+### Current deployment: Render and Vercel without a payment card
 
 The chosen public deployment uses one **Render Free** web service, **Neon Free** Postgres 16 with pgvector, **Upstash Free** Redis, and **Vercel Hobby**. The VM instructions below remain available for the alternative Docker Compose deployment. The current public URL is [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/), which forwards requests to the Render service at [https://tomato-ai-platform-m23m.onrender.com](https://tomato-ai-platform-m23m.onrender.com). Render, Neon, and Upstash are in Singapore. Render's `PUBLIC_ORIGIN` is set to the Vercel URL, and automatic deployment from Git is disabled, so later code changes require a manual Render deployment.
 
@@ -58,7 +425,7 @@ The chosen public deployment uses one **Render Free** web service, **Neon Free**
 1. Create a Neon Free Postgres 16 project in Singapore. Copy its direct connection string, including `sslmode=require`, for `DATABASE_URL`. The existing project for this deployment is `tomato-ai-platform`.
 2. Create an Upstash Free Redis database in Singapore. Copy the TLS `rediss://...` URL for `REDIS_URL`. Do not use the REST URL.
 3. In Render, create a Blueprint from the repository's `render.yaml`, or create a Free Docker web service in Singapore with Dockerfile path `./Dockerfile.render` and health check `/healthz`. Use only the Free plan and do not attach a payment method.
-4. Set `DATABASE_URL`, `REDIS_URL`, and `GROQ_API_KEY` in Render. Use only a Groq free-plan key. Set `PUBLIC_ORIGIN` initially to a placeholder HTTPS URL and update it after creating Vercel. The Blueprint generates `TOMATO_ADMIN_TOKEN` and `TOMATO_JUDGE_TOKEN`. For a manually created service, generate two different strong tokens and also set `TOMATO_REQUIRE_ADMIN=1` and `TOMATO_EVAL_HOOKS=1`.
+4. Set `DATABASE_URL`, `REDIS_URL`, `GROQ_API_KEY`, and `GEMINI_API_KEY` in Render. Use only Groq and Gemini free-tier accounts without paid billing. Set `PUBLIC_ORIGIN` initially to a placeholder HTTPS URL and update it after creating Vercel. The Blueprint generates `TOMATO_ADMIN_TOKEN` and `TOMATO_JUDGE_TOKEN`. For a manually created service, generate two different strong tokens and also set `TOMATO_REQUIRE_ADMIN=1` and `TOMATO_EVAL_HOOKS=1`.
 5. Check `https://<render-service>.onrender.com/healthz`. Generate the Vercel configuration:
 
    ```bash
@@ -67,6 +434,8 @@ The chosen public deployment uses one **Render Free** web service, **Neon Free**
 
 6. Deploy `deploy/vercel` as a Vercel Hobby project with that root directory. Disable Deployment Protection for the production URL. Set `PUBLIC_ORIGIN` on Render to the stable production Vercel URL and redeploy.
 7. Run the judge checks with the Vercel URL and `TOMATO_JUDGE_TOKEN`. Verify a normal chat request separately without that token to confirm live Groq responses.
+
+The Blueprint builds from `main` and sets `TOMATO_PUBLIC_DEMO=1`. The existing Render service was created on `dev`; changing the Blueprint does not by itself change that existing service. Set its branch to `main` in Render before deploying from the default branch.
 
 Render Free does not provide SSH. Call the refund agent through Vercel with `POST /api/agent/refund` and JSON `{"message": "refund order 1001"}`, sending either `X-Tomato-Admin-Token` or `X-Tomato-Judge-Token`. The judge token uses the private mock; the admin token uses the live provider.
 
@@ -99,6 +468,9 @@ The host `.env` names are:
 | `GROQ_API_KEY` | Groq vendor key. Empty skips that provider. |
 | `SARVAM_API_KEY` | Sarvam vendor key. Empty skips that provider. |
 | `OPENAI_API_KEY` | OpenAI vendor key. Empty skips that provider. |
+| `GEMINI_API_KEY` | Optional Google Gemini vendor key. When set, Gemini is added to the live providers. |
+| `TOMATO_PUBLIC_DEMO` | `1` enables the restricted, self-service mock demo. Default `0`. |
+| `HTTP_PORT`, `HTTPS_PORT` | Host ports published by Compose. Defaults are 80 and 443. |
 | `USD_INR` | Rupees per US dollar. The example uses 84. |
 | `DATABASE_URL` | Postgres for teams, prompts, traces, and the cache. |
 | `REDIS_URL` | Redis for keys, RPM, budgets, the breaker, and traces. |
@@ -111,7 +483,7 @@ The host `.env` names are:
 | `TOMATO_JUDGE_TOKEN` | Separate secret that enables authenticated deterministic verification requests. |
 | `TOMATO_TEAM_CREATE_PER_MINUTE`, `TOMATO_TEAM_CREATE_PER_DAY` | Global limits for unauthenticated team creation on a protected deployment. Defaults are 20 and 200. |
 
-Provider names used by routing and by `X-Tomato-Chaos: fail-provider=<name>` are `xai`, `groq`, `sarvam`, and `openai`. `auto` and an unknown model id follow the team policy. A known model id stays on the provider that lists it. The policy defaults are:
+Provider names used by routing and by `X-Tomato-Chaos: fail-provider=<name>` are `xai`, `groq`, `sarvam`, and `openai`, plus `gemini` when its key is configured. `auto` and an unknown model id follow the team policy. A known model id stays on the provider that lists it. The policy defaults are:
 
 | Provider | Cheapest | Fastest | Best quality |
 | --- | --- | --- | --- |
@@ -119,6 +491,9 @@ Provider names used by routing and by `X-Tomato-Chaos: fail-provider=<name>` are
 | groq | openai/gpt-oss-20b | openai/gpt-oss-20b | openai/gpt-oss-120b |
 | sarvam | sarvam-105b | deepseekv4.1-flash-1017-interactive | sarvam-105b |
 | openai | gpt-6-luna | gpt-6.1-terra | gpt-6.3-astra |
+| gemini (optional) | gemini-3.5-flash-lite | gemini-3.5-flash-lite | gemini-3.5-flash-lite |
+
+### Verification checks
 
 The judge checks call `PUBLIC_ORIGIN` only:
 
@@ -130,7 +505,7 @@ For a protected deployment, export `TOMATO_JUDGE_TOKEN` in the shell running the
 
 Set `TOMATO_EVAL_HOOKS=1` on that origin before the run. The other files under `tests/` call the apps in process. When `PUBLIC_ORIGIN` is unset, `tests/test_judge.py` starts a local origin for the duration of that file so the same checks can run on a build machine.
 
-### Vercel public origin
+### Alternative VM deployment: Vercel public origin
 
 The Vercel Hobby project is only the public front door. Its root directory is `deploy/vercel`, which contains static files and rewrite configuration. The gateway, control plane, Postgres, Redis, and workers remain in Docker Compose on the VM. Use a VM that remains free through 31 January, and keep Vercel on the Hobby plan.
 
@@ -162,7 +537,7 @@ The Vercel Hobby project is only the public front door. Its root directory is `d
 5. Set `PUBLIC_ORIGIN` in the VM's `.env` to that Vercel URL and run `docker compose up -d --wait` on the VM.
 6. In an incognito window, open `/healthz` on the Vercel URL. With `TOMATO_EVAL_HOOKS=1` on the VM, run the judge checks above.
 
-### HTTPS on the VM
+### Alternative VM deployment: HTTPS
 
 When `VM_PUBLIC_IP` is set, Compose starts Caddy 2.11.9 with `deploy/Caddyfile.vm`. Caddy requests a free, publicly trusted [Let's Encrypt IP address certificate](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) using the `shortlived` profile. No custom domain or paid service is needed. These certificates last 160 hours, and Caddy renews them automatically while it is running. Certificates persist in the `caddy-data` volume; do not remove that volume during updates.
 
@@ -170,7 +545,7 @@ In VM mode, port 443 serves the application over HTTPS, and port 80 redirects ap
 
 When `VM_PUBLIC_IP` is empty, Compose uses `deploy/Caddyfile` for local development: HTTP on port 80 and HTTPS on `localhost` with Caddy's internal certificate. If `PUBLIC_ORIGIN` is an HTTPS URL and `VM_PUBLIC_IP` is empty, Caddy refuses to start rather than exposing the local HTTP configuration on a public deployment.
 
-The rewrites preserve the path, method, query string, and body for `/healthz`, `/v1/*`, `/api/eval/*`, `/api/prompts`, `/api/prompts/*`, `/admin`, and `/dashboard`. Admin and dashboard subpaths are also forwarded. CDN caching is disabled for these responses.
+The rewrites preserve the path, method, query string, and body for `/healthz`, `/v1/*`, `/api/eval/*`, `/api/prompts`, `/api/prompts/*`, `/admin`, and `/dashboard`. Admin and dashboard subpaths are also forwarded. The generated Vercel configuration also forwards `/api/agent/refund`, which is implemented by the combined Render service and the native launcher. CDN caching is disabled for these responses.
 
 ### Administration and the private refund agent
 
@@ -184,7 +559,7 @@ The refund agent is private. To request a decision, connect to the VM over SSH a
 docker compose exec -T agent python -c 'import json, urllib.request; r = urllib.request.Request("http://127.0.0.1:8090/refund", data=json.dumps({"message": "Please refund order 1001"}).encode(), headers={"Content-Type": "application/json"}); print(urllib.request.urlopen(r, timeout=60).read().decode())'
 ```
 
-### Backups
+### Alternative VM deployment: backups
 
 The following setup assumes the repository is in `/opt/tomato-ai-platform`. If it is elsewhere, change `WorkingDirectory` and `ExecStart` in `deploy/systemd/tomato-backup.service`.
 
@@ -265,10 +640,46 @@ Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 
 ## Test logins
 
-- Create a temporary team and API key with `POST https://tomato-ai-platform-one.vercel.app/api/eval/team` and JSON body `{}`. Use the returned key as `Authorization: Bearer <key>` for chat requests. Team creation is rate-limited.
+**Your own local or cloud installation:** generate your own credentials with the setup instructions above. For a local installation, `python3 scripts/init_local_env.py` creates them in `.env`. Use username `admin` and your admin token to open `/admin` or `/dashboard`.
+
+**Existing public deployment:**
+
+- Create a temporary team and API key with `POST https://tomato-ai-platform-one.vercel.app/api/eval/team` and JSON body `{}`. Use the returned key as `Authorization: Bearer <key>` for live chat requests. Team creation is rate-limited.
+- When `TOMATO_PUBLIC_DEMO=1` is enabled, open [the public demo](https://tomato-ai-platform-one.vercel.app/api/eval/demo) and create an isolated demo session without credentials from the owner. The demo always uses the mock provider.
 - For the browser admin page, use username `admin` and the value of `TOMATO_ADMIN_TOKEN` stored in Render's environment settings.
-- For judge verification, send `X-Tomato-Judge-Token` with the value of `TOMATO_JUDGE_TOKEN` from Render. This gives access to prompts, evaluations, the dashboard, and the refund agent, and uses the private deterministic mock for model calls.
-- No passwords or tokens are published here. The project owner must share judge access through a private channel approved for the contest.
+- For unrestricted judge verification, send `X-Tomato-Judge-Token` with the value of `TOMATO_JUDGE_TOKEN` from Render. This gives access to shared prompts, evaluation management, the global dashboard, and the refund agent, and uses the private deterministic mock for model calls.
+- No passwords or tokens are published here. If full judge access is needed, the project owner must share it through a private channel approved for the contest.
+
+### Public demo API
+
+```bash
+DEMO_BASE=https://tomato-ai-platform-one.vercel.app
+DEMO_KEY=$(curl --fail --silent --show-error -X POST "$DEMO_BASE/api/eval/demo" \
+  -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["api_key"])')
+
+curl --fail --silent --show-error "$DEMO_BASE/v1/chat/completions" \
+  -H "Authorization: Bearer $DEMO_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello demo"}]}'
+
+curl --fail --silent --show-error "$DEMO_BASE/api/eval/demo/dashboard" \
+  -H "Authorization: Bearer $DEMO_KEY"
+```
+
+Each demo key belongs to one isolated team and expires after 24 hours. It always uses mock responses, labeled `X-Tomato-Provider-Mode: mock`, and never calls a live provider. It cannot access administration or the shared dashboard, prompts, or evaluations.
+
+| Request | Purpose |
+| --- | --- |
+| `POST /api/eval/demo` | Create a demo session and return its key, prompt name, and expiry. |
+| `POST /v1/chat/completions` | Chat, streaming, tools, and fallback using the demo bearer key. |
+| `GET /api/eval/demo/prompt` | Read this session's prompt. |
+| `POST /api/eval/demo/prompt/versions` | Add a version with `{"template":"Answer: {{word}}"}`. |
+| `POST /api/eval/demo/prompt/promote` | Promote a version with `{"version":2}`. |
+| `POST /api/eval/demo/evals` | Queue a comparison of prompt versions 1 and 2 across two models. |
+| `GET /api/eval/demo/evals` | Read this session's evaluation results. |
+| `POST /api/eval/demo/refund` | Run the refund agent against this session's own synthetic order. |
+| `GET /api/eval/demo/dashboard` | Read this session's traces and metrics. |
+
+The public demo allows three new sessions per minute and 40 per day across the deployment. Each session allows 100 requests, two evaluations, and three refunds. Requests are also subject to global demo limits. Expired demo data is removed when later demo sessions are created. Set `TOMATO_PUBLIC_DEMO=0` and redeploy to disable it.
 
 ## AI usage log
 
@@ -289,7 +700,7 @@ Based on [docs/contest-description.md](docs/contest-description.md). Status as o
 - [x] **Live HTTPS link:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) and its `/healthz` endpoint respond without login.
 - [ ] **Live model providers:** add keys for at least two real providers that cannot incur charges, then redeploy Render. The planned zero-cost setup currently specifies only Groq.
 - [ ] **End-to-end live verification:** verify chat, streaming, tools, fallback, cache, guardrails, evaluations, dashboard, and refunds through the public URL.
-- [ ] **Judge access:** provide judges with the verification credentials privately.
+- [ ] **Judge access:** deploy and enable the restricted public demo, or provide judges with verification credentials privately.
 - [x] **README setup and configuration:** includes setup instructions and [.env.example](.env.example).
 - [x] **README feature status and test logins:** included above without publishing credentials.
 - [ ] **AI usage log:** started above; complete the record for earlier development.

@@ -44,3 +44,6 @@ docs/code-walk-build-day-25th-dec.md
 
 # Local database backups
 backups/
+
+# Native local launcher data
+.local-tomato/

@@ -65,7 +65,9 @@ class ControlSecurity:
         public = path in {"/healthz", "/readyz"} or (
             method in {"GET", "HEAD"} and path == "/api/eval/providers"
         )
-        if not protected or public:
+        # Demo routes authenticate their own isolated session keys.
+        demo_path = _within(path, "/api/eval/demo")
+        if not protected or public or demo_path:
             await self.app(scope, receive, send)
             return
 

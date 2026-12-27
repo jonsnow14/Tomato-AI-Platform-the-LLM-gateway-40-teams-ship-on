@@ -141,6 +141,12 @@ def _client() -> Redis:
     return command_client()
 
 
+def _isolated(provider: str) -> str:
+    from shared.demo import public_demo
+
+    return "public-demo-" + provider if public_demo.get() else provider
+
+
 def breaker_key(provider: str) -> str:
     """Return the Redis hash key breaker:<provider> holding state, open_until_ms, and
     open_ms.
@@ -150,7 +156,7 @@ def breaker_key(provider: str) -> str:
     the old key would leave the new key in place.
     Test: `uv run pytest tests/test_routing.py::test_a_failed_probe_doubles_the_open_window`.
     """
-    return f"breaker:{provider}"
+    return f"breaker:{_isolated(provider)}"
 
 
 def _events_key(provider: str) -> str:
@@ -162,7 +168,7 @@ def _events_key(provider: str) -> str:
     closed.
     Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
     """
-    return f"breaker:{provider}:events"
+    return f"breaker:{_isolated(provider)}:events"
 
 
 def _probe_key(provider: str) -> str:
@@ -173,7 +179,7 @@ def _probe_key(provider: str) -> str:
     Changing this: lets two probes through, or strands a provider in half_open until the key expires.
     Test: `uv run pytest tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
     """
-    return f"breaker:{provider}:probe"
+    return f"breaker:{_isolated(provider)}:probe"
 
 
 async def begin_call(provider: str) -> str:
@@ -318,7 +324,7 @@ async def read_route_bundle(
     pipe = client.pipeline(transaction=False)
     pipe.get(snapshot_key)
     for name in names:
-        pipe.lrange(f"latency:{name}", 0, 31)
+        pipe.lrange(f"latency:{_isolated(name)}", 0, 31)
     pipe.hgetall("quality:rank")
     for name in names:
         pipe.hget(breaker_key(name), "state")
@@ -354,7 +360,7 @@ async def latency_p50(names: list[str]) -> dict[str, float]:
     try:
         pipe = client.pipeline(transaction=False)
         for name in names:
-            pipe.lrange(f"latency:{name}", 0, 31)
+            pipe.lrange(f"latency:{_isolated(name)}", 0, 31)
         rows = await pipe.execute()
     except Exception as exc:
         log.warning("latency read failed (%s)", exc.__class__.__name__)
@@ -381,7 +387,7 @@ async def record_ttft(provider: str, ttft_ms: int) -> None:
         return
     client = _client()
     try:
-        key = f"latency:{provider}"
+        key = f"latency:{_isolated(provider)}"
         pipe = client.pipeline(transaction=False)
         pipe.lpush(key, str(ttft_ms))
         pipe.ltrim(key, 0, 31)

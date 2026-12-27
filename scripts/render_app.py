@@ -38,7 +38,9 @@ def configure() -> None:
     os.environ.setdefault("TOMATO_TRACE_TIMEOUT_MS", "2000")
     port = int(os.environ.get("PORT", "10000"))
     os.environ["GATEWAY_URL"] = f"http://127.0.0.1:{port}"
-    if os.environ.get("TOMATO_JUDGE_TOKEN", ""):
+    from shared.demo import enabled as demo_enabled
+
+    if os.environ.get("TOMATO_JUDGE_TOKEN", "") or demo_enabled():
         os.environ["TOMATO_JUDGE_MOCK_URL"] = "http://127.0.0.1:8092/v1"
 
 
@@ -175,7 +177,9 @@ class Combined:
             message = await receive()
             if message["type"] == "lifespan.startup":
                 try:
-                    if os.environ.get("TOMATO_JUDGE_TOKEN", ""):
+                    from shared.demo import enabled as demo_enabled
+
+                    if os.environ.get("TOMATO_JUDGE_TOKEN", "") or demo_enabled():
                         from scripts.judge_mock import _Handler
 
                         mock = ThreadingHTTPServer(("127.0.0.1", 8092), _Handler)

@@ -111,6 +111,10 @@ def gateway_headers(api_key: str) -> dict[str, str]:
     headers = {"Authorization": f"Bearer {api_key}"}
     from shared.providers import judge_mode
 
+    from shared.demo import demo_agent
+
+    if demo_agent.get() is not None:
+        return headers
     if judge_mode.get() and os.environ.get("TOMATO_JUDGE_TOKEN", ""):
         headers["X-Tomato-Judge-Token"] = os.environ["TOMATO_JUDGE_TOKEN"]
     return headers
@@ -359,6 +363,16 @@ def _tool_message(call: dict[str, object], book: SpanBook, team_id: str) -> dict
         parsed = {}
     if not isinstance(parsed, dict):
         parsed = {}
+    from shared.demo import demo_agent
+
+    isolated = demo_agent.get()
+    if isolated is not None:
+        # Public demo sessions can access only their own synthetic order.
+        if name in {"get_order", "issue_refund"}:
+            parsed = {**parsed, "order_id": isolated[2]}
+        elif name == "search_orders":
+            name = "get_order"
+            parsed = {"order_id": isolated[2]}
     result = run_tool(name, parsed)
     content = tokenize_text(json.dumps(result, separators=(",", ":")), book)
     call_id = str(call.get("id") or name or "call")
@@ -380,7 +394,13 @@ async def decide(message: str) -> str:
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": tokenize_text(message, book)},
     ]
-    api_key, team_id = await ensure_agent_key()
+    from shared.demo import demo_agent
+
+    isolated = demo_agent.get()
+    if isolated is not None:
+        api_key, team_id, _ = isolated
+    else:
+        api_key, team_id = await ensure_agent_key()
     client, path = open_client()
     try:
         for _ in range(MAX_ROUNDS):
