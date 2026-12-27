@@ -160,6 +160,11 @@ class Combined:
             return
         if scope["type"] != "http":
             return
+        from shared.judge_view import JudgeViewSecurity
+
+        await JudgeViewSecurity(self._dispatch, service="control")(scope, receive, send)
+
+    async def _dispatch(self, scope, receive, send) -> None:
         path = scope.get("path", "")
         if path == "/healthz" or within(path, "/v1"):
             await self.gateway(scope, receive, send)

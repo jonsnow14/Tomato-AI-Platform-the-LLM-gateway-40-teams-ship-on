@@ -55,4 +55,13 @@ def health_app(service: str, probe: Probe) -> FastAPI:
             return {"status": "unavailable", "service": service}
         return {"status": "ok", "service": service}
 
+    # Keep the read-only boundary outside middleware added by individual services.
+    original_build = app.build_middleware_stack
+
+    def build_middleware_stack():
+        from shared.judge_view import JudgeViewSecurity
+
+        return JudgeViewSecurity(original_build(), service=service)
+
+    app.build_middleware_stack = build_middleware_stack
     return app

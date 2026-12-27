@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from shared.judge_view import sanitize, viewer_active
+
 
 def _esc(value: object) -> str:
     """Escape one value for HTML text and attributes.
@@ -30,9 +32,20 @@ def _page(title: str, body: str) -> str:
         "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.4rem .6rem}"
         "label{display:block;margin-top:.6rem}form{margin:1rem 0}"
         "</style></head><body>"
-        "<p><a href=\"/admin\">Teams</a></p>"
+        f"{_navigation()}"
         f"<h1>{_esc(title)}</h1>{body}</body></html>"
     )
+
+
+def _navigation() -> str:
+    if viewer_active():
+        return (
+            '<p><a href="/admin">Teams</a> · <a href="/admin/prompts">Prompts and evaluations</a>'
+            ' · <a href="/dashboard">Dashboard</a></p>'
+            "<p><strong>Read-only judge view.</strong> Secrets and personal data are hidden. "
+            "Changes are disabled.</p>"
+        )
+    return '<p><a href="/admin">Teams</a></p>'
 
 
 def _options(current: str) -> str:
@@ -49,7 +62,9 @@ def _options(current: str) -> str:
     return "".join(parts)
 
 
-def team_list_page(teams: list[dict[str, Any]]) -> str:
+def team_list_page(
+    teams: list[dict[str, Any]], prompts: list[dict[str, Any]] | None = None
+) -> str:
     """Render the team table and the promote form.
 
     Used by: GET /admin.
@@ -57,6 +72,8 @@ def team_list_page(teams: list[dict[str, Any]]) -> str:
     The plaintext key is not on this page.
     Test: `uv run pytest tests/test_admin.py::test_admin_pages_create_update_and_promote`.
     """
+    if viewer_active():
+        teams = sanitize(teams)
     rows = []
     for team in teams:
         topics = ", ".join(str(topic) for topic in team.get("blocked_topics") or [])
@@ -84,6 +101,11 @@ def team_list_page(teams: list[dict[str, Any]]) -> str:
         "<label>Version <input name=\"version\" type=\"number\" min=\"1\" required></label>"
         "<button type=\"submit\">Promote</button></form>"
     )
+    if viewer_active():
+        body = body.replace('<p><a href="/admin/teams/new">New team</a></p>', "", 1)
+        body = body.split("<h2>Promote a prompt</h2>", 1)[0]
+        body += "<h2>Prompts</h2>" + _prompt_table(prompts or [])
+        body += '<p><a href="/admin/prompts">View all prompts and evaluation runs</a></p>'
     return _page("Teams", body)
 
 
@@ -136,9 +158,48 @@ def team_page(
     team's handlers. The page does not show an existing key.
     Test: `uv run pytest tests/test_admin.py::test_admin_pages_create_update_and_promote`.
     """
+    if viewer_active():
+        team = sanitize(team)
+        comparisons = sanitize(comparisons) if comparisons is not None else None
     team_id = _esc(team["id"])
     topics = "\n".join(str(topic) for topic in team.get("blocked_topics") or [])
     note = f"<p>{_esc(message)}</p>" if message else ""
+    if viewer_active():
+        fields = (
+            ("Team id", team["id"]),
+            ("Name", team["name"]),
+            ("RPM", team["rpm"]),
+            ("Budget INR", team["budget_inr"]),
+            ("Budget tokens", team["budget_tokens"]),
+            ("Budget refill", "on" if team.get("budget_refill") else "off"),
+            ("Routing policy", team["policy"]),
+            ("Shadow model", team.get("shadow_model") or ""),
+            ("Blocked topics", topics),
+        )
+        body = "<table><tbody>" + "".join(
+            f"<tr><th>{_esc(label)}</th><td>{_esc(value)}</td></tr>"
+            for label, value in fields
+        ) + "</tbody></table>"
+    else:
+        body = _team_forms(team, team_id, topics, note)
+    if comparisons is not None:
+        rows = "".join(
+            "<tr>" + "".join(f"<td>{_esc(value)}</td>" for value in row) + "</tr>"
+            for row in comparisons
+        )
+        body += (
+            "<h2>Shadow comparisons</h2>"
+            "<table><thead><tr><th>Request</th><th>Primary model</th>"
+            "<th>Primary latency ms</th><th>Primary INR</th><th>Shadow provider</th>"
+            "<th>Shadow model</th><th>Shadow output length</th>"
+            "<th>Shadow latency ms</th><th>Shadow INR</th></tr></thead><tbody>"
+            + rows
+            + "</tbody></table>"
+        )
+    return _page(str(team["name"]), body)
+
+
+def _team_forms(team: dict[str, Any], team_id: str, topics: str, note: str) -> str:
     body = (
         note
         + f"<p>Refill is {'on' if team.get('budget_refill') else 'off'}.</p>"
@@ -157,18 +218,45 @@ def team_page(
         f"<form method=\"post\" action=\"/admin/teams/{team_id}/keys\">"
         "<button type=\"submit\">Create key</button></form>"
     )
-    if comparisons is not None:
-        rows = "".join(
-            "<tr>" + "".join(f"<td>{_esc(value)}</td>" for value in row) + "</tr>"
-            for row in comparisons
+    return body
+
+
+def _prompt_table(prompts: list[dict[str, Any]]) -> str:
+    if viewer_active():
+        prompts = sanitize(prompts)
+    rows = "".join(
+        "<tr>"
+        f"<td>{_esc(item['name'])}</td>"
+        f"<td>{_esc(item['version'])}</td>"
+        f"<td>{_esc(item['status'])}</td>"
+        f"<td><pre style=\"white-space:pre-wrap\">{_esc(item['template'])}</pre></td>"
+        "</tr>"
+        for item in prompts
+    )
+    return (
+        "<table><thead><tr><th>Name</th><th>Version</th><th>Status</th><th>Template</th>"
+        "</tr></thead><tbody>" + rows + "</tbody></table>"
+    )
+
+
+def prompts_page(prompts: list[dict[str, Any]], runs: list[dict[str, Any]]) -> str:
+    if viewer_active():
+        runs = sanitize(runs)
+    rows = "".join(
+        "<tr>"
+        f'<td><a href="/api/eval/runs/{_esc(run["id"])}">{_esc(run["id"])}</a></td>'
+        + "".join(
+            f"<td>{_esc(run[key])}</td>"
+            for key in ("prompt_name", "version_a", "version_b", "model_a", "model_b", "status")
         )
-        body += (
-            "<h2>Shadow comparisons</h2>"
-            "<table><thead><tr><th>Request</th><th>Primary model</th>"
-            "<th>Primary latency ms</th><th>Primary INR</th><th>Shadow provider</th>"
-            "<th>Shadow model</th><th>Shadow output length</th>"
-            "<th>Shadow latency ms</th><th>Shadow INR</th></tr></thead><tbody>"
-            + rows
-            + "</tbody></table>"
-        )
-    return _page(str(team["name"]), body)
+        + "</tr>"
+        for run in runs
+    )
+    body = (
+        "<p>Showing up to 200 of the most recent prompt records and 50 recent evaluation runs.</p>"
+        + _prompt_table(prompts)
+        + "<h2>Evaluation runs</h2><table><thead><tr><th>Run</th><th>Prompt</th>"
+        "<th>Version A</th><th>Version B</th><th>Model A</th><th>Model B</th><th>Status</th>"
+        "</tr></thead><tbody>" + rows + "</tbody></table>"
+    )
+    return _page("Prompts and evaluations", body)

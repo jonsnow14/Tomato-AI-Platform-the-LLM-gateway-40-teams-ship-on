@@ -21,7 +21,8 @@ from psycopg.types.json import Json
 from pydantic import BaseModel, Field
 
 from shared.errors import error_response
-from shared.prompts import NAME_RE, load_prompt, publish_prompt
+from shared.prompts import NAME_RE, load_prompt, load_prompt_postgres, publish_prompt
+from shared.judge_view import sanitize, viewer_active
 
 log = logging.getLogger("control.prompts")
 
@@ -506,19 +507,22 @@ async def get_prompt(name: str) -> JSONResponse:
     if invalid is not None:
         return invalid
     try:
-        snapshot = await load_prompt(name)
+        if viewer_active():
+            # Read directly so a judge request does not populate the Redis cache.
+            snapshot = await asyncio.to_thread(load_prompt_postgres, name)
+        else:
+            snapshot = await load_prompt(name)
     except Exception as exc:
         log.warning("prompt read failed (%s)", exc.__class__.__name__)
         return _store_failed("prompt_store_failed")
     if snapshot is None:
         return _not_found("prompt_not_found")
-    return JSONResponse(
-        {
-            "name": snapshot.get("name") or name,
-            "active": snapshot.get("active"),
-            "versions": _version_list(snapshot),
-        }
-    )
+    result = {
+        "name": snapshot.get("name") or name,
+        "active": snapshot.get("active"),
+        "versions": _version_list(snapshot),
+    }
+    return JSONResponse(sanitize(result) if viewer_active() else result)
 
 
 @router.post("/api/eval/datasets")
@@ -588,4 +592,4 @@ async def get_run(run_id: str) -> JSONResponse:
         return _store_failed("run_store_failed")
     if view is None:
         return error_response(404, "Run not found", "invalid_request_error", "run_not_found")
-    return JSONResponse(view)
+    return JSONResponse(sanitize(view) if viewer_active() else view)

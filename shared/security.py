@@ -18,6 +18,10 @@ def matches(supplied: str | None, expected: str) -> bool:
 def is_admin(headers: Mapping[str, str]) -> bool:
     """Accept the admin token in a dedicated header or as a browser Basic password."""
     expected = os.environ.get("TOMATO_ADMIN_TOKEN", "")
+    from shared.judge_view import reserved_credential
+
+    if reserved_credential(expected):
+        return False
     if matches(headers.get("x-tomato-admin-token"), expected):
         return True
     authorization = headers.get("authorization", "")
@@ -39,7 +43,12 @@ def judge_enabled() -> bool:
 
 def is_judge(headers: Mapping[str, str]) -> bool:
     """Check the separate credential used for deterministic verification requests."""
-    return matches(headers.get("x-tomato-judge-token"), os.environ.get("TOMATO_JUDGE_TOKEN", ""))
+    expected = os.environ.get("TOMATO_JUDGE_TOKEN", "")
+    from shared.judge_view import reserved_credential
+
+    if reserved_credential(expected):
+        return False
+    return matches(headers.get("x-tomato-judge-token"), expected)
 
 
 def protection_required() -> bool:

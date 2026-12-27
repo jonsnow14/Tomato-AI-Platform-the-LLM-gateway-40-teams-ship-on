@@ -22,6 +22,8 @@ services:
         generateValue: true
       - key: TOMATO_JUDGE_TOKEN
         generateValue: true
+      - key: TOMATO_JUDGE_VIEW_PASSWORD
+        value: "tomato-public-judge-view"
       - key: TOMATO_REQUIRE_ADMIN
         value: "1"
       - key: TOMATO_EVAL_HOOKS

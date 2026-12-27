@@ -47,6 +47,12 @@ class ControlSecurity:
         request = Request(scope)
         path = request.url.path
         method = request.method
+        from shared.judge_view import viewer_active
+
+        if viewer_active():
+            # The outer middleware authenticated this request and enforced the allowlist.
+            await self.app(scope, receive, send)
+            return
         admin = is_admin(request.headers)
         judge = is_judge(request.headers)
         protected = protection_required()
