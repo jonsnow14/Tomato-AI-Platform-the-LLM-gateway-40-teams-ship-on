@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -32,6 +33,7 @@ from redis.asyncio import Redis
 from shared.auth import TeamKey
 from shared.cache import resolve_cache
 from shared.embed import embed_text
+from shared.http_pool import HttpPool
 from shared.keys import generate_key, hash_key
 from shared.migrate import apply_migrations
 
@@ -153,8 +155,8 @@ async def _streams(origin: str, key: str) -> list[float]:
 
     Used by: main. Each request carries a dummy tool so the gateway skips the cache.
     Changing this: measures a cache lookup, or subtracts something other than the mock header.
-    Overhead is client time to response headers minus X-Mock-Handler-Ms. A missing header counts
-    as zero mock time. Fifty drained calls warm the pools first and are not samples.
+    Overhead is client time to first body byte minus X-Mock-Handler-Ms.
+    Fifty drained calls warm the pools first and are not samples.
     Test: `uv run python -m scripts.load_overhead`.
     """
     body = {
@@ -163,45 +165,45 @@ async def _streams(origin: str, key: str) -> list[float]:
         "tools": [{"type": "function", "function": {"name": "noop", "parameters": {"type": "object"}}}],
         "messages": [{"role": "user", "content": "ping"}],
     }
-    headers = {"Authorization": f"Bearer {key}"}
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    url = origin + "/v1/chat/completions"
+    pool = HttpPool()
 
-    async def drain(client: httpx.AsyncClient) -> None:
-        """Read one stream to the end so its connection returns to the pool.
-
-        Used by: _streams, before the timed burst.
-        Changing this: leaves the timed burst opening new connections.
-        Test: `uv run python -m scripts.load_overhead`.
-        """
-        async with client.stream("POST", origin + "/v1/chat/completions", json=body, headers=headers) as response:
+    async def drain() -> None:
+        response = await pool.post_json(url, headers, body, 30.0)
+        try:
             data = await response.aread()
-            _check_stream(response, data)
+        finally:
+            await response.aclose()
+        if response.status_code != 200:
+            raise RuntimeError(f"gateway returned HTTP {response.status_code}")
+        if b'"pong"' not in data or b"data: [DONE]" not in data or b'"error"' in data:
+            raise RuntimeError("gateway returned an incomplete or failed stream")
 
-    async def one(client: httpx.AsyncClient) -> float:
-        """Return one request's overhead in milliseconds.
-
-        Used by: _streams, fifty times at once.
-        Changing this: records full response time instead of time to the first byte.
-        The clock stops when the first response body bytes arrive. The rest of the stream
-        is then read and checked.
-        Test: `uv run python -m scripts.load_overhead`.
-        """
+    async def one() -> float:
         started = time.perf_counter()
-        async with client.stream("POST", origin + "/v1/chat/completions", json=body, headers=headers) as response:
-            data = b""
-            elapsed_ms = 0.0
-            async for chunk in response.aiter_bytes():
-                if chunk and not data:
+        response = await pool.post_json(url, headers, body, 30.0)
+        chunks: list[bytes] = []
+        elapsed_ms = 0.0
+        try:
+            async for piece in response._iter_bytes():
+                if piece and not chunks:
                     elapsed_ms = (time.perf_counter() - started) * 1000
-                data += chunk
-            _check_stream(response, data)
-            header = response.headers.get("x-mock-handler-ms")
-            if header is None:
-                raise RuntimeError("gateway did not forward X-Mock-Handler-Ms")
-            return elapsed_ms - float(header)
+                chunks.append(piece)
+        finally:
+            await response.aclose()
+        data = b"".join(chunks)
+        if response.status_code != 200:
+            raise RuntimeError(f"gateway returned HTTP {response.status_code}")
+        if b'"pong"' not in data or b"data: [DONE]" not in data or b'"error"' in data:
+            raise RuntimeError("gateway returned an incomplete or failed stream")
+        header = response.headers.get("x-mock-handler-ms")
+        if header is None:
+            raise RuntimeError("gateway did not forward X-Mock-Handler-Ms")
+        return elapsed_ms - float(header)
 
-    async with _measurement_client() as client:
-        await asyncio.gather(*[drain(client) for _ in range(50)])
-        return list(await asyncio.gather(*[one(client) for _ in range(50)]))
+    await asyncio.gather(*[drain() for _ in range(50)])
+    return list(await asyncio.gather(*[one() for _ in range(50)]))
 
 
 def _fastembed_cached() -> bool:
@@ -217,6 +219,7 @@ def _fastembed_cached() -> bool:
     if configured:
         roots.append(Path(configured))
     roots.append(Path.home() / ".cache" / "fastembed")
+    roots.append(Path(tempfile.gettempdir()) / "fastembed_cache")
     roots.append(Path("/opt/fastembed"))
     for root in roots:
         if not root.is_dir():
@@ -519,6 +522,11 @@ def _main() -> None:
             print(f"cache_lookup_p95_ms {p95(lookups):.2f}")
             print(f"cache_embed {mode}")
             print(f"samples {len(overhead)}")
+            with redis.Redis.from_url(os.environ["REDIS_URL"], decode_responses=True, socket_connect_timeout=2) as rclient:
+                enqueued = int(rclient.xlen(stream))
+                dropped = int(rclient.get("trace_enqueue_dropped") or 0)
+            print(f"traces_enqueued {enqueued}")
+            print(f"traces_dropped {dropped}")
             from gateway.chat import PHASES
 
             buckets: dict[str, list[float]] = {}
@@ -562,6 +570,11 @@ def main() -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--client":
-        print(json.dumps(asyncio.run(_streams(sys.argv[2], sys.stdin.readline().strip()))))
+        try:
+            import uvloop
+            _run = uvloop.run
+        except ImportError:
+            _run = asyncio.run
+        print(json.dumps(_run(_streams(sys.argv[2], sys.stdin.readline().strip()))))
     else:
         main()

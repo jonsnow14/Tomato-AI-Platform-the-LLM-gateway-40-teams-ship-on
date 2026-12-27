@@ -22,10 +22,10 @@ class JudgeMode:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        headers = Headers(scope=scope)
-        if "x-tomato-judge-token" not in headers:
+        if not any(k == b"x-tomato-judge-token" for k, _ in scope.get("headers", ())):
             await self.app(scope, receive, send)
             return
+        headers = Headers(scope=scope)
         if not is_judge(headers):
             response = JSONResponse(
                 {"error": {"message": "Invalid verification token", "type": "invalid_request_error",

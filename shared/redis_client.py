@@ -10,8 +10,9 @@ import asyncio
 import os
 
 from redis.asyncio import Redis
+from redis.commands.core import AsyncScript
 
-_loop_clients: dict[int, Redis] = {}
+_loop_clients: dict[tuple[int, str], Redis] = {}
 
 
 def command_client() -> Redis:
@@ -23,15 +24,30 @@ def command_client() -> Redis:
     across event loops. Callers must not close it after one command.
     Test: `uv run python -m scripts.load_overhead`.
     """
-    loop_id = id(asyncio.get_running_loop())
-    client = _loop_clients.get(loop_id)
+    url = os.environ["REDIS_URL"]
+    key = (id(asyncio.get_running_loop()), url)
+    client = _loop_clients.get(key)
     if client is not None:
         return client
     client = Redis.from_url(
-        os.environ["REDIS_URL"],
+        url,
         decode_responses=True,
         socket_connect_timeout=2,
-        max_connections=64,
+        max_connections=256,
     )
-    _loop_clients[loop_id] = client
+    _loop_clients[key] = client
     return client
+
+
+_scripts: dict[tuple[int, str], AsyncScript] = {}
+
+
+def cached_script(source: str) -> AsyncScript:
+    """Return a registered AsyncScript (EVALSHA) bound to the loop's command_client."""
+    client = command_client()
+    key = (id(client), source)
+    fn = _scripts.get(key)
+    if fn is None:
+        fn = client.register_script(source)
+        _scripts[key] = fn
+    return fn

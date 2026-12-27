@@ -14,6 +14,8 @@ from redis.asyncio import Redis
 from shared.keys import hash_key, parse_bearer
 from shared.redis_client import command_client
 
+_miss_locks: dict[tuple[int, str], asyncio.Lock] = {}
+
 
 @dataclass(frozen=True)
 class TeamKey:
@@ -308,12 +310,20 @@ async def authenticate(
     if not from_cache:
         snapshot = await read_snapshot(key_hash)
     if snapshot is None:
-        snapshot = await asyncio.to_thread(load_snapshot_postgres, key_hash)
-        if snapshot is None:
-            return None, "invalid_api_key"
-        try:
-            await write_snapshot(key_hash, snapshot)
-        except Exception:
-            # The request can still proceed. The next call fills Redis again.
-            pass
+        lock_key = (id(asyncio.get_running_loop()), key_hash)
+        lock = _miss_locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _miss_locks[lock_key] = lock
+        async with lock:
+            snapshot = await read_snapshot(key_hash)
+            if snapshot is None:
+                snapshot = await asyncio.to_thread(load_snapshot_postgres, key_hash)
+                if snapshot is None:
+                    return None, "invalid_api_key"
+                try:
+                    await write_snapshot(key_hash, snapshot)
+                except Exception:
+                    # The request can still proceed. The next call fills Redis again.
+                    pass
     return team_key_from_snapshot(snapshot), None

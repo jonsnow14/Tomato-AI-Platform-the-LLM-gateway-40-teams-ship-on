@@ -100,7 +100,30 @@ def _spec(
 judge_mode: ContextVar[bool] = ContextVar("judge_mode", default=False)
 
 
+_PROVIDER_ENV_KEYS = (
+    "XAI_API_KEY", "XAI_BASE_URL",
+    "GROQ_API_KEY", "GROQ_BASE_URL",
+    "SARVAM_API_KEY", "SARVAM_BASE_URL",
+    "OPENAI_API_KEY", "OPENAI_BASE_URL",
+    "GEMINI_API_KEY", "GEMINI_BASE_URL",
+    "PROVIDER_TIMEOUT_S", "TOMATO_JUDGE_MOCK_URL",
+)
+_PROVIDER_CACHE: tuple[tuple[object, ...], tuple[Provider, ...]] | None = None
+
+
 def load_providers() -> tuple[Provider, ...]:
+    global _PROVIDER_CACHE
+    env = os.environ
+    sig = (judge_mode.get(), *(env.get(k) for k in _PROVIDER_ENV_KEYS))
+    cached = _PROVIDER_CACHE
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    result = _load_providers_uncached()
+    _PROVIDER_CACHE = (sig, result)
+    return result
+
+
+def _load_providers_uncached() -> tuple[Provider, ...]:
     """Return live providers, or the private mock for an authenticated verification request."""
     providers = _load_providers()
     if judge_mode.get():

@@ -27,11 +27,16 @@ class PublicDemo:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        headers = Headers(scope=scope)
-        token = demo.demo_token(headers.get("authorization"))
+        auth_raw = None
+        for k, v in scope.get("headers", ()):
+            if k == b"authorization":
+                auth_raw = v.decode("latin-1")
+                break
+        token = demo.demo_token(auth_raw)
         if token is None:
             await self.app(scope, receive, send)
             return
+        headers = Headers(scope=scope)
 
         async def reject(status: int, message: str, code: str = "demo_error") -> None:
             await demo.error(status, message, code)(scope, receive, send)

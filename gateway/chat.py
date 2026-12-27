@@ -26,6 +26,27 @@ from email.utils import parsedate_to_datetime
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
+
+
+class _FastStreamResponse(StreamingResponse):
+    """StreamingResponse without anyio.create_task_group overhead per stream."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+            }
+        )
+        async for chunk in self.body_iterator:
+            if not isinstance(chunk, (bytes, memoryview)):
+                chunk = chunk.encode(self.charset)
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        if self.background is not None:
+            await self.background()
 
 from gateway.shadow import schedule_shadow
 
@@ -59,6 +80,7 @@ from shared.cache import (
     sse_chunks,
 )
 from shared.errors import error_response
+from shared.http_pool import HttpPool, HttpPoolError, HttpPoolTimeout, PooledResponse, upstream_pool
 from shared.keys import hash_key, parse_bearer
 from shared.prompts import apply_prompt
 from shared.providers import Provider, load_providers
@@ -386,8 +408,8 @@ class _Attempt:
     """
     kind: str
     response: JSONResponse | None = None
-    client: httpx.AsyncClient | None = None
-    upstream: httpx.Response | None = None
+    client: HttpPool | None = None
+    upstream: PooledResponse | None = None
     started: float = 0.0
     retry_after: float | None = None
 
@@ -410,22 +432,18 @@ async def _send(
     Test: `uv run pytest tests/test_gateway_contract.py::test_stream_and_tool_call_for_each_provider tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
     """
     budget = max(0.05, timeout_s)
-    timeout = httpx.Timeout(budget, connect=min(5.0, budget))
     headers = {"Authorization": f"Bearer {provider.api_key}", "Content-Type": "application/json"}
     url = f"{provider.base_url}/chat/completions"
-    client = _upstream_client()
+    client = upstream_pool()
     started = time.monotonic()
     t_send = time.perf_counter()
     try:
-        response = await client.send(
-            client.build_request("POST", url, headers=headers, json=payload, timeout=timeout),
-            stream=True,
-        )
+        response = await client.post_json(url, headers, payload, budget)
         _mark("httpx-send", t_send)
-    except httpx.TimeoutException as exc:
+    except (HttpPoolTimeout, httpx.TimeoutException) as exc:
         _mark(f"send-{exc.__class__.__name__}", t_send)
         return _Attempt(kind="retry", started=started)
-    except httpx.HTTPError as exc:
+    except (HttpPoolError, httpx.HTTPError) as exc:
         _mark(f"send-{exc.__class__.__name__}", t_send)
         return _Attempt(kind="retry", started=started)
 
@@ -595,6 +613,7 @@ def _stream_response(
     outbound: str,
     hold: Hold | None,
     draft: TraceDraft,
+    background: BackgroundTasks | None = None,
 ) -> StreamingResponse:
     """Wrap an open provider stream as a StreamingResponse. Forward lines, copy usage from
     the chunks, and record the breaker outcome when the generator finishes.
@@ -608,32 +627,20 @@ def _stream_response(
     assert attempt.client is not None
     assert attempt.upstream is not None
     response = attempt.upstream
+    raw_chunks: list[bytes] = []
+    state: dict[str, object] = {"failed": False, "first_at": None}
 
-    async def generate() -> AsyncIterator[bytes]:
-        """Yield the provider SSE lines, remember usage, and in finally record ok or fail, the
-        time to the first data line, enqueue the trace, and close the upstream response.
-
-        Used by: the StreamingResponse returned by _stream_response. Starlette iterates it as the
-        client reads.
-        Changing this: changes what the client receives after a mid-stream drop and what the breaker
-        stores. A failure yields _sse_error and records fail. A clean finish records ok and
-        the latency sample. Skipping the enqueue drops the trace for a finished stream.
-        Closing the shared HTTP client here drops every later provider call on this process.
-        Test: `uv run pytest tests/test_routing.py::test_stream_fallback_keeps_the_provider_usage tests/test_routing.py::test_a_dropped_stream_does_not_call_the_next_provider`.
-        """
+    async def finalize() -> None:
         request_id = ""
         usage: object = None
         output_text = ""
         toolish = False
-        failed = False
-        first_at: float | None = None
-        try:
-            async for line in response.aiter_lines():
-                if line.startswith("data:"):
-                    piece = line[5:].strip()
-                    if piece and piece != "[DONE]":
-                        if first_at is None:
-                            first_at = time.monotonic()
+        if raw_chunks:
+            full = b"".join(raw_chunks)
+            for raw_line in full.splitlines():
+                if raw_line.startswith(b"data:"):
+                    piece = raw_line[5:].strip()
+                    if piece and piece != b"[DONE]":
                         try:
                             chunk = json.loads(piece)
                         except json.JSONDecodeError:
@@ -646,7 +653,50 @@ def _stream_response(
                             output_text += _assistant_text(chunk)
                             if saw_tool_call(chunk):
                                 toolish = True
-                yield (line + "\n").encode()
+        first_at = state["first_at"]
+        failed = bool(state["failed"])
+        ttft_ms = int((first_at - attempt.started) * 1000) if isinstance(first_at, float) else None
+
+        async def _record() -> None:
+            try:
+                if failed:
+                    await record_outcome(provider.name, "fail")
+                else:
+                    mark = first_at if isinstance(first_at, float) else time.monotonic()
+                    await asyncio.gather(
+                        record_outcome(provider.name, "ok"),
+                        record_ttft(provider.name, int((mark - attempt.started) * 1000)),
+                    )
+            except Exception as exc:
+                log.warning("stream outcome failed (%s)", exc.__class__.__name__)
+
+        _, charged = await asyncio.gather(
+            _record(),
+            _settle(hold, team, provider, requested, outbound, request_id, usage, output_text),
+        )
+        _note_charge(draft, provider, outbound, charged, ttft_ms)
+        if failed:
+            draft.status = "error"
+            draft.error_type = "provider_error"
+        else:
+            draft.status = "success"
+            draft.error_type = None
+        remember_store(draft, output_text, toolish)
+        await emit_trace(draft)
+
+
+
+    async def generate() -> AsyncIterator[bytes]:
+        failed = False
+        first_at: float | None = None
+        try:
+            async for raw_piece in response._iter_bytes():
+                if not raw_piece:
+                    continue
+                if first_at is None:
+                    first_at = time.monotonic()
+                raw_chunks.append(raw_piece)
+                yield raw_piece
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except Exception as exc:
@@ -654,34 +704,17 @@ def _stream_response(
             log.warning("provider stream failed provider=%s (%s)", provider.name, exc.__class__.__name__)
             yield _sse_error()
         finally:
-            ttft_ms = int((first_at - attempt.started) * 1000) if first_at is not None else None
-            try:
-                if failed:
-                    await record_outcome(provider.name, "fail")
-                else:
-                    await record_outcome(provider.name, "ok")
-                    mark = first_at if first_at is not None else time.monotonic()
-                    await record_ttft(provider.name, int((mark - attempt.started) * 1000))
-            except Exception as exc:
-                log.warning("stream outcome failed (%s)", exc.__class__.__name__)
-            charged = await _settle(hold, team, provider, requested, outbound, request_id, usage, output_text)
-            _note_charge(draft, provider, outbound, charged, ttft_ms)
-            if failed:
-                draft.status = "error"
-                draft.error_type = "provider_error"
-            else:
-                draft.status = "success"
-                draft.error_type = None
-            remember_store(draft, output_text, toolish)
-            await emit_trace(draft)
+            state["failed"] = failed
+            state["first_at"] = first_at
             await response.aclose()
+            await finalize()
 
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     if os.environ.get("TOMATO_LOAD_TEST") == "1":
         mock_time = response.headers.get("x-mock-handler-ms")
         if mock_time is not None:
             headers["X-Mock-Handler-Ms"] = mock_time
-    return StreamingResponse(
+    return _FastStreamResponse(
         generate(),
         media_type="text/event-stream",
         headers=headers,
@@ -845,6 +878,7 @@ async def _one_provider(
     output_cap: int,
     hold: Hold | None,
     draft: TraceDraft,
+    background: BackgroundTasks | None = None,
 ) -> JSONResponse | StreamingResponse | None:
     """Try one provider until it returns a client response, exhausts two retries, swaps a
     missing model once, or runs out of deadline. Return None to move to the next
@@ -925,7 +959,7 @@ async def _one_provider(
                 return JSONResponse(content=parsed)
             return attempt.response
         if attempt.kind == "stream":
-            return _stream_response(attempt, team, provider, requested, model, hold, draft)
+            return _stream_response(attempt, team, provider, requested, model, hold, draft, background)
         if attempt.kind == "client" and attempt.response is not None:
             if probing:
                 await release_probe(provider.name)
@@ -1095,8 +1129,7 @@ async def _provider_gate(name: str, states: dict[str, str] | None) -> str:
     return await begin_call(name)
 
 
-@router.post("/v1/chat/completions", response_model=None)
-async def chat_completions(request: Request, background: BackgroundTasks) -> JSONResponse | StreamingResponse:
+async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
     """Handle POST /v1/chat/completions: authenticate, validate, order providers, and walk
     them until one responds. The route uses response_model=None because the result is
     either JSON or a stream. RPM and budget are checked before any provider call.
@@ -1117,9 +1150,11 @@ async def chat_completions(request: Request, background: BackgroundTasks) -> JSO
     Test: `uv run pytest tests/test_gateway_contract.py tests/test_routing.py tests/test_traces.py tests/test_prompts.py tests/test_cache.py tests/test_judge.py tests/test_shadow.py`.
     """
     phase_t0 = time.perf_counter()
+    background: BackgroundTasks | None = None
     header = request.headers.get("authorization")
     providers = load_providers()
     names = [provider.name for provider in providers]
+    raw_body = await request.body()
     bundle = await _route_bundle(header, names)
     if bundle is None:
         team, auth_error = await authenticate(header)
@@ -1138,7 +1173,7 @@ async def chat_completions(request: Request, background: BackgroundTasks) -> JSO
     started = time.monotonic()
     draft = new_trace(team.team_id, team.key_id, team.policy, started)
     try:
-        body = await request.json()
+        body = json.loads(raw_body)
     except Exception:
         draft.error_type = "invalid_json"
         await emit_trace(draft)
@@ -1188,7 +1223,11 @@ async def chat_completions(request: Request, background: BackgroundTasks) -> JSO
         plan, hit = await asyncio.to_thread(resolve_cache, body, team, requested)
     if hit is not None:
         replayed = await _replay_hit(hit, team, body, requested, stream, draft, deadline_s)
-        schedule_shadow(background, team, body, draft.request_id, replayed)
+        if team.shadow_model:
+            background = BackgroundTasks()
+            schedule_shadow(background, team, body, draft.request_id, replayed)
+            if background.tasks:
+                replayed.background = background
         return replayed
     draft.cache_plan = plan
     hold: Hold | None = None
@@ -1250,13 +1289,18 @@ async def chat_completions(request: Request, background: BackgroundTasks) -> JSO
             output_cap=cap,
             hold=hold,
             draft=draft,
+            background=background,
         )
         if outcome is not None:
             if skipped:
                 draft.fallback_from = skipped[0]
             if not isinstance(outcome, StreamingResponse):
                 await emit_trace(draft)
-            schedule_shadow(background, team, body, draft.request_id, outcome)
+            if team.shadow_model:
+                background = BackgroundTasks()
+                schedule_shadow(background, team, body, draft.request_id, outcome)
+                if background.tasks:
+                    outcome.background = background
             _mark("returned", phase_t0)
             return outcome
         saw_failure = True
@@ -1274,3 +1318,5 @@ async def chat_completions(request: Request, background: BackgroundTasks) -> JSO
     draft.error_type = "providers_unavailable"
     await emit_trace(draft)
     return error_response(503, "All providers failed", "server_error", "providers_unavailable")
+
+router.add_route("/v1/chat/completions", chat_completions, methods=["POST"])

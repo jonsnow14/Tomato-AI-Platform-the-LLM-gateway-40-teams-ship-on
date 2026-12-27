@@ -6,12 +6,14 @@ other 4xx responses do not call this. A half-open probe is one SET NX.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
 
 from redis.asyncio import Redis
 
+from shared.fast_redis import fast_redis
 from shared.redis_client import command_client
 
 log = logging.getLogger("gateway.breaker")
@@ -192,9 +194,12 @@ async def begin_call(provider: str) -> str:
     provider drops that vendor. Returning call while open disables the breaker.
     Test: `uv run pytest tests/test_routing.py::test_a_failed_probe_doubles_the_open_window tests/test_routing.py::test_a_real_timeout_opens_the_breaker_and_a_probe_closes_it`.
     """
-    client = _client()
     try:
-        result = await client.eval(_BEGIN, 2, breaker_key(provider), _probe_key(provider), str(now_ms()), str(PROBE_TTL_S))
+        result = await fast_redis().evalsha_or_load(
+            _BEGIN,
+            keys=[breaker_key(provider), _probe_key(provider)],
+            args=[str(now_ms()), str(PROBE_TTL_S)],
+        )
     except Exception as exc:
         log.warning("breaker read failed provider=%s (%s)", provider, exc.__class__.__name__)
         return "call"
@@ -217,20 +222,18 @@ async def record_outcome(provider: str, kind: str) -> None:
     if kind not in {"ok", "fail"}:
         return
     member = f"{kind}:{now_ms()}:{uuid.uuid4().hex}"
-    client = _client()
     try:
-        result = await client.eval(
+        result = await fast_redis().evalsha_or_load(
             _RECORD,
-            3,
-            breaker_key(provider),
-            _events_key(provider),
-            _probe_key(provider),
-            str(now_ms()),
-            kind,
-            str(WINDOW_MS),
-            str(OPEN_MS_START),
-            str(OPEN_MS_MAX),
-            member,
+            keys=[breaker_key(provider), _events_key(provider), _probe_key(provider)],
+            args=[
+                str(now_ms()),
+                kind,
+                str(WINDOW_MS),
+                str(OPEN_MS_START),
+                str(OPEN_MS_MAX),
+                member,
+            ],
         )
     except Exception as exc:
         log.warning("breaker record failed provider=%s (%s)", provider, exc.__class__.__name__)
@@ -306,42 +309,106 @@ def _ranks(raw: object) -> dict[str, float]:
     return ranks
 
 
+_ROUTE_BUNDLE = """
+local snap = redis.call('GET', KEYS[1])
+local q = redis.call('HGETALL', KEYS[2])
+local n = tonumber(ARGV[1])
+local out = {snap or false, q}
+for i = 1, n do
+  local raw = redis.call('LRANGE', KEYS[2 + i], 0, 31)
+  local nums = {}
+  for j = 1, #raw do
+    local v = tonumber(raw[j])
+    if v ~= nil and v >= 0 then
+      nums[#nums + 1] = v
+    end
+  end
+  if #nums > 0 then
+    table.sort(nums)
+    local idx = math.floor((#nums - 1) / 2) + 1
+    out[#out + 1] = tostring(nums[idx])
+  else
+    out[#out + 1] = false
+  end
+end
+for i = 1, n do
+  local st = redis.call('HGET', KEYS[2 + n + i], 'state')
+  out[#out + 1] = st or ''
+end
+return out
+"""
+
+_inflight_bundles: dict[tuple[int, str, tuple[str, ...]], asyncio.Future[tuple[str | None, dict[str, float], dict[str, float], dict[str, str]]]] = {}
+
+
+async def _fetch_route_bundle(
+    snapshot_key: str,
+    names: list[str],
+) -> tuple[str | None, dict[str, float], dict[str, float], dict[str, str]]:
+    n = len(names)
+    keys = [snapshot_key, "quality:rank"]
+    for name in names:
+        keys.append(f"latency:{_isolated(name)}")
+    for name in names:
+        keys.append(breaker_key(name))
+    rows = await fast_redis().evalsha_or_load(_ROUTE_BUNDLE, keys, [str(n)])
+    raw = rows[0]
+    snapshot = raw if isinstance(raw, str) else None
+    q_raw = rows[1]
+    q_map: dict[str, object] = {}
+    if isinstance(q_raw, list):
+        for i in range(0, len(q_raw) - 1, 2):
+            q_map[str(q_raw[i])] = q_raw[i + 1]
+    elif isinstance(q_raw, dict):
+        q_map = q_raw
+    quality = _ranks(q_map)
+    latency: dict[str, float] = {}
+    for idx, name in enumerate(names):
+        med = rows[2 + idx]
+        if med is not None and med is not False:
+            try:
+                latency[name] = float(med)
+            except (TypeError, ValueError):
+                pass
+    states: dict[str, str] = {}
+    offset = 2 + n
+    for idx, name in enumerate(names):
+        st = rows[offset + idx]
+        states[name] = "" if not st else str(st)
+    return snapshot, latency, quality, states
+
+
 async def read_route_bundle(
     snapshot_key: str,
     names: list[str],
 ) -> tuple[str | None, dict[str, float], dict[str, float], dict[str, str]]:
-    """Read the auth snapshot, latency samples, quality ranks, and breaker states in one
-    Redis round trip.
+    """Read the auth snapshot, latency medians, quality ranks, and breaker states in one
+    Redis EVALSHA round trip, coalescing identical concurrent in-flight reads.
 
-    Used by: gateway.chat._route_bundle. The reserve script is not in this pipeline, because
-    it needs the team id from the snapshot. begin_call is also separate when the state is open.
-    Changing this: splits those reads into one connection each. A Redis error propagates so the
-    caller can fall back to the separate functions. A missing snapshot is None, not an error.
-    A missing breaker hash is an empty state, which means closed.
+    Used by: gateway.chat._route_bundle. Never caches past completion, so sequential calls
+    always observe fresh Redis state.
     Test: `uv run pytest tests/test_routing.py tests/test_gateway_contract.py`.
     """
-    client = _client()
-    pipe = client.pipeline(transaction=False)
-    pipe.get(snapshot_key)
-    for name in names:
-        pipe.lrange(f"latency:{_isolated(name)}", 0, 31)
-    pipe.hgetall("quality:rank")
-    for name in names:
-        pipe.hget(breaker_key(name), "state")
-    rows = await pipe.execute()
-    raw = rows[0]
-    snapshot = raw if isinstance(raw, str) else None
-    latency: dict[str, float] = {}
-    for name, samples in zip(names, rows[1 : 1 + len(names)], strict=True):
-        median = _lower_median(samples)
-        if median is not None:
-            latency[name] = median
-    quality = _ranks(rows[1 + len(names)])
-    states: dict[str, str] = {}
-    offset = 2 + len(names)
-    for name, state in zip(names, rows[offset:], strict=True):
-        states[name] = "" if state is None else str(state)
-    return snapshot, latency, quality, states
+    loop = asyncio.get_running_loop()
+    key = (id(loop), snapshot_key, tuple(names))
+    existing = _inflight_bundles.get(key)
+    if existing is not None:
+        return await asyncio.shield(existing)
+    fut: asyncio.Future[tuple[str | None, dict[str, float], dict[str, float], dict[str, str]]] = loop.create_future()
+    _inflight_bundles[key] = fut
+    try:
+        result = await _fetch_route_bundle(snapshot_key, names)
+        if not fut.done():
+            fut.set_result(result)
+        return result
+    except BaseException as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+            fut.exception()
+        raise
+    finally:
+        if _inflight_bundles.get(key) is fut:
+            _inflight_bundles.pop(key, None)
 
 
 async def latency_p50(names: list[str]) -> dict[str, float]:
@@ -385,13 +452,13 @@ async def record_ttft(provider: str, ttft_ms: int) -> None:
     """
     if ttft_ms < 0:
         return
-    client = _client()
     try:
         key = f"latency:{_isolated(provider)}"
-        pipe = client.pipeline(transaction=False)
-        pipe.lpush(key, str(ttft_ms))
-        pipe.ltrim(key, 0, 31)
-        await pipe.execute()
+        fr = fast_redis()
+        await asyncio.gather(
+            fr.execute("LPUSH", key, str(ttft_ms)),
+            fr.execute("LTRIM", key, "0", "31"),
+        )
     except Exception as exc:
         log.warning("latency record failed provider=%s (%s)", provider, exc.__class__.__name__)
 

@@ -18,6 +18,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 from redis.asyncio import Redis
 
 from shared.auth import TeamKey
+from shared.fast_redis import fast_redis
 from shared.redis_client import command_client
 from shared.providers import ModelSpec, Provider
 from shared.routing import model_for, rupees_per_1k, usd_inr
@@ -35,6 +36,7 @@ local tokens_key = KEYS[3]
 local inflight = KEYS[4]
 local window_key = KEYS[5]
 local hold = KEYS[6]
+local held_key = KEYS[7]
 local now = tonumber(ARGV[1])
 local rpm_limit = tonumber(ARGV[2])
 local request_id = ARGV[3]
@@ -50,6 +52,7 @@ if redis.call('EXISTS', inr) == 0 then
   redis.call('SET', inr, cap_milli)
   redis.call('SET', tokens_key, cap_tokens)
   redis.call('SET', window_key, now)
+  redis.call('DEL', held_key)
 end
 
 if refill == 1 then
@@ -62,9 +65,19 @@ if refill == 1 then
 end
 
 local expired = redis.call('ZRANGEBYSCORE', inflight, '-inf', now)
-for i = 1, #expired do
-  redis.call('ZREM', inflight, expired[i])
-  redis.call('DEL', prefix .. expired[i])
+if #expired > 0 then
+  local exp_m = 0
+  local exp_t = 0
+  for i = 1, #expired do
+    local hk = prefix .. expired[i]
+    local fields = redis.call('HMGET', hk, 'milli', 'tokens')
+    exp_m = exp_m + (tonumber(fields[1]) or 0)
+    exp_t = exp_t + (tonumber(fields[2]) or 0)
+    redis.call('ZREM', inflight, expired[i])
+    redis.call('DEL', hk)
+  end
+  if exp_m > 0 then redis.call('HINCRBY', held_key, 'milli', -exp_m) end
+  if exp_t > 0 then redis.call('HINCRBY', held_key, 'tokens', -exp_t) end
 end
 
 redis.call('ZREMRANGEBYSCORE', rpm, '-inf', now - 60000)
@@ -86,11 +99,12 @@ end
 
 local held_milli = 0
 local held_tokens = 0
-local members = redis.call('ZRANGE', inflight, 0, -1)
-for i = 1, #members do
-  local fields = redis.call('HMGET', prefix .. members[i], 'milli', 'tokens')
-  held_milli = held_milli + (tonumber(fields[1]) or 0)
-  held_tokens = held_tokens + (tonumber(fields[2]) or 0)
+if redis.call('ZCARD', inflight) == 0 then
+  redis.call('DEL', held_key)
+else
+  local hf = redis.call('HMGET', held_key, 'milli', 'tokens')
+  held_milli = math.max(0, tonumber(hf[1]) or 0)
+  held_tokens = math.max(0, tonumber(hf[2]) or 0)
 end
 
 local bal_milli = tonumber(redis.call('GET', inr)) or 0
@@ -101,15 +115,22 @@ end
 
 redis.call('ZADD', inflight, expiry, request_id)
 redis.call('HSET', hold, 'milli', reserve_milli, 'tokens', reserve_tokens)
+redis.call('HINCRBY', held_key, 'milli', reserve_milli)
+redis.call('HINCRBY', held_key, 'tokens', reserve_tokens)
 return {'ok', '0'}
 """
 
 _RECONCILE = """
+local fields = redis.call('HMGET', KEYS[4], 'milli', 'tokens')
 local removed = redis.call('ZREM', KEYS[3], ARGV[1])
 local deleted = redis.call('DEL', KEYS[4])
 if removed == 0 and deleted == 0 then
   return 0
 end
+local hm = tonumber(fields[1]) or 0
+local ht = tonumber(fields[2]) or 0
+if hm > 0 then redis.call('HINCRBY', KEYS[5], 'milli', -hm) end
+if ht > 0 then redis.call('HINCRBY', KEYS[5], 'tokens', -ht) end
 local bal_milli = tonumber(redis.call('GET', KEYS[1])) or 0
 local bal_tokens = tonumber(redis.call('GET', KEYS[2])) or 0
 local next_milli = bal_milli - tonumber(ARGV[2])
@@ -122,8 +143,15 @@ return 1
 """
 
 _RELEASE = """
-redis.call('ZREM', KEYS[1], ARGV[1])
-redis.call('DEL', KEYS[2])
+local fields = redis.call('HMGET', KEYS[2], 'milli', 'tokens')
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+local deleted = redis.call('DEL', KEYS[2])
+if removed > 0 or deleted > 0 then
+  local hm = tonumber(fields[1]) or 0
+  local ht = tonumber(fields[2]) or 0
+  if hm > 0 then redis.call('HINCRBY', KEYS[3], 'milli', -hm) end
+  if ht > 0 then redis.call('HINCRBY', KEYS[3], 'tokens', -ht) end
+end
 return 1
 """
 
@@ -275,6 +303,22 @@ def output_cap(body: dict[str, object]) -> int:
     return DEFAULT_OUTPUT_CAP
 
 
+_CAP_CACHE: dict[str, int] = {}
+_RATE_CACHE: tuple[str, Decimal] | None = None
+_PRICE_CACHE: dict[tuple[str, str, str, Decimal], tuple[Decimal, Decimal]] = {}
+
+
+def _cached_usd_inr() -> Decimal:
+    global _RATE_CACHE
+    raw = os.environ.get("USD_INR", "84")
+    cached = _RATE_CACHE
+    if cached is not None and cached[0] == raw:
+        return cached[1]
+    val = usd_inr()
+    _RATE_CACHE = (raw, val)
+    return val
+
+
 def cap_milli(budget_inr: str) -> int:
     """Convert a rupee cap to milli-rupees, rounding down.
 
@@ -283,6 +327,9 @@ def cap_milli(budget_inr: str) -> int:
     so this cap is the amount tests exhaust.
     Test: `uv run pytest tests/test_budgets.py::test_prices_and_token_count`.
     """
+    cached = _CAP_CACHE.get(budget_inr)
+    if cached is not None:
+        return cached
     try:
         value = Decimal(budget_inr)
     except Exception:
@@ -290,7 +337,10 @@ def cap_milli(budget_inr: str) -> int:
     if value < 0:
         return 0
     milli = value * Decimal(1000)
-    return int(milli.to_integral_value(rounding=ROUND_DOWN))
+    res = int(milli.to_integral_value(rounding=ROUND_DOWN))
+    if len(_CAP_CACHE) < 1024:
+        _CAP_CACHE[budget_inr] = res
+    return res
 
 
 def spec_for(provider: Provider, model_id: str) -> ModelSpec:
@@ -314,8 +364,13 @@ def milli_rupees(prompt_tokens: int, completion_tokens: int, model: ModelSpec, r
     Changing this: under-reserves a call or debits a different amount than the price table.
     Test: `uv run pytest tests/test_budgets.py::test_prices_and_token_count`.
     """
-    cost = Decimal(prompt_tokens) * rupees_per_1k(model.input_per_1m, model.currency, rate)
-    cost += Decimal(completion_tokens) * rupees_per_1k(model.output_per_1m, model.currency, rate)
+    pk = (model.input_per_1m, model.output_per_1m, model.currency, rate)
+    pair = _PRICE_CACHE.get(pk)
+    if pair is None:
+        pair = (rupees_per_1k(model.input_per_1m, model.currency, rate), rupees_per_1k(model.output_per_1m, model.currency, rate))
+        if len(_PRICE_CACHE) < 512:
+            _PRICE_CACHE[pk] = pair
+    cost = Decimal(prompt_tokens) * pair[0] + Decimal(completion_tokens) * pair[1]
     if cost <= 0:
         return 0
     return int(cost.to_integral_value(rounding=ROUND_CEILING))
@@ -335,7 +390,7 @@ def reserve_cost(
     Changing this: lets two in-flight calls overspend, or rejects a call that would have fit.
     Test: `uv run pytest tests/test_budgets.py::test_prices_and_token_count tests/test_budgets.py::test_a_dead_request_holds_budget_until_expiry`.
     """
-    chosen = rate if rate is not None else usd_inr()
+    chosen = rate if rate is not None else _cached_usd_inr()
     prompt = count_input_tokens(body)
     cap = output_cap(body)
     worst = 0
@@ -384,6 +439,10 @@ def inflight_key(team_id: str) -> str:
     Test: `uv run pytest tests/test_budgets.py::test_a_dead_request_holds_budget_until_expiry`.
     """
     return f"inflight:{team_id}"
+
+
+def held_key(team_id: str) -> str:
+    return f"budget:{team_id}:held"
 
 
 def hold_prefix(team_id: str) -> str:
@@ -454,7 +513,7 @@ async def reserve(
     """
     if fixed is None:
         milli, tokens, cap = reserve_cost(body, providers, requested, team.policy)
-        input_tokens = count_input_tokens(body)
+        input_tokens = max(0, tokens - cap)
     else:
         milli, tokens, cap = fixed
         input_tokens = count_input_tokens(body) if fixed_input is None else fixed_input
@@ -464,27 +523,30 @@ async def reserve(
     input_tokens = max(0, int(input_tokens))
     request_id = uuid.uuid4().hex
     expiry = now_ms() + int(deadline_s * 1000) + HOLD_GRACE_MS
-    client = _client()
     try:
-        result = await client.eval(
+        result = await fast_redis().evalsha_or_load(
             _RESERVE,
-            6,
-            rpm_key(team.key_id),
-            budget_inr_key(team.team_id),
-            budget_tokens_key(team.team_id),
-            inflight_key(team.team_id),
-            window_key(team.team_id),
-            hold_prefix(team.team_id) + request_id,
-            str(now_ms()),
-            str(team.rpm),
-            request_id,
-            str(milli),
-            str(tokens),
-            str(expiry),
-            str(cap_milli(team.budget_inr)),
-            str(team.budget_tokens),
-            str(_flag(team.budget_refill)),
-            hold_prefix(team.team_id),
+            keys=[
+                rpm_key(team.key_id),
+                budget_inr_key(team.team_id),
+                budget_tokens_key(team.team_id),
+                inflight_key(team.team_id),
+                window_key(team.team_id),
+                hold_prefix(team.team_id) + request_id,
+                held_key(team.team_id),
+            ],
+            args=[
+                str(now_ms()),
+                str(team.rpm),
+                request_id,
+                str(milli),
+                str(tokens),
+                str(expiry),
+                str(cap_milli(team.budget_inr)),
+                str(team.budget_tokens),
+                str(_flag(team.budget_refill)),
+                hold_prefix(team.team_id),
+            ],
         )
     except Exception as exc:
         log.warning("budget reserve failed team=%s (%s)", team.team_id, exc.__class__.__name__)
@@ -567,18 +629,21 @@ async def reconcile(hold: Hold, debit_milli: int, debit_tokens: int) -> None:
     Changing this: deletes the hold without debiting, or debits twice. The balance floors at zero.
     Test: `uv run pytest tests/test_budgets.py::test_admin_budget_refills_after_a_day`.
     """
-    client = _client()
     try:
-        await client.eval(
+        await fast_redis().evalsha_or_load(
             _RECONCILE,
-            4,
-            budget_inr_key(hold.team_id),
-            budget_tokens_key(hold.team_id),
-            inflight_key(hold.team_id),
-            hold_prefix(hold.team_id) + hold.request_id,
-            hold.request_id,
-            str(max(0, debit_milli)),
-            str(max(0, debit_tokens)),
+            keys=[
+                budget_inr_key(hold.team_id),
+                budget_tokens_key(hold.team_id),
+                inflight_key(hold.team_id),
+                hold_prefix(hold.team_id) + hold.request_id,
+                held_key(hold.team_id),
+            ],
+            args=[
+                hold.request_id,
+                str(max(0, debit_milli)),
+                str(max(0, debit_tokens)),
+            ],
         )
     except Exception as exc:
         log.warning("budget reconcile failed team=%s (%s)", hold.team_id, exc.__class__.__name__)
@@ -593,14 +658,15 @@ async def release_hold(hold: Hold) -> None:
     produced no usage.
     Test: `uv run pytest tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
     """
-    client = _client()
     try:
-        await client.eval(
+        await fast_redis().evalsha_or_load(
             _RELEASE,
-            2,
-            inflight_key(hold.team_id),
-            hold_prefix(hold.team_id) + hold.request_id,
-            hold.request_id,
+            keys=[
+                inflight_key(hold.team_id),
+                hold_prefix(hold.team_id) + hold.request_id,
+                held_key(hold.team_id),
+            ],
+            args=[hold.request_id],
         )
     except Exception as exc:
         log.warning("budget release failed team=%s (%s)", hold.team_id, exc.__class__.__name__)

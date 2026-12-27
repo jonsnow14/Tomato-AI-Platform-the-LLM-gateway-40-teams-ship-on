@@ -18,6 +18,7 @@ from decimal import Decimal
 from redis.asyncio import Redis
 
 from shared.budgets import spec_for
+from shared.fast_redis import fast_redis
 from shared.providers import Provider
 from shared.routing import rupees_per_1k, usd_inr
 
@@ -26,7 +27,7 @@ log = logging.getLogger("gateway.trace")
 STREAM = "traces"
 GROUP = "trace-worker"
 MAXLEN = 100_000
-BUDGET_S = 0.005
+BUDGET_S = 0.15
 DROPPED_KEY = "trace_enqueue_dropped"
 
 
@@ -174,7 +175,7 @@ def inr_for(provider: Provider, model_id: str, prompt_tokens: int, completion_to
     return format(rupees.quantize(Decimal("0.000000001")), "f")
 
 
-_loop_clients: dict[int, Redis] = {}
+_loop_clients: dict[tuple[int, str], Redis] = {}
 
 
 def _client() -> Redis:
@@ -186,17 +187,19 @@ def _client() -> Redis:
     cache-sized event misses the budget.
     Test: `uv run pytest tests/test_traces.py tests/test_judge.py::test_cache_isolation_exact_hit_order_miss_and_redacted_miss`.
     """
-    loop_id = id(asyncio.get_running_loop())
-    client = _loop_clients.get(loop_id)
+    url = os.environ["REDIS_URL"]
+    key = (id(asyncio.get_running_loop()), url)
+    client = _loop_clients.get(key)
     if client is not None:
         return client
     client = Redis.from_url(
-        os.environ["REDIS_URL"],
+        url,
         decode_responses=True,
         socket_connect_timeout=1,
         socket_timeout=1,
+        max_connections=128,
     )
-    _loop_clients[loop_id] = client
+    _loop_clients[key] = client
     return client
 
 
@@ -208,7 +211,8 @@ def _forget_client() -> Redis | None:
     Changing this: reuses a client that was cancelled mid-command, so later traces fail.
     Test: `uv run pytest tests/test_traces.py::test_a_slow_redis_does_not_hold_the_completion`.
     """
-    return _loop_clients.pop(id(asyncio.get_running_loop()), None)
+    url = os.environ.get("REDIS_URL", "")
+    return _loop_clients.pop((id(asyncio.get_running_loop()), url), None)
 
 
 async def _xadd(encoded: str) -> None:
@@ -219,11 +223,15 @@ async def _xadd(encoded: str) -> None:
     Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
     """
     maxlen = int(os.environ.get("TOMATO_TRACE_MAXLEN", str(MAXLEN)))
-    await _client().xadd(
+    await fast_redis().execute(
+        "XADD",
         stream_name(),
-        {"event": encoded},
-        maxlen=maxlen,
-        approximate=True,
+        "MAXLEN",
+        "~",
+        str(maxlen),
+        "*",
+        "event",
+        encoded,
     )
 
 
@@ -234,7 +242,7 @@ async def _incr_dropped() -> None:
     Changing this: hides dropped traces. The completion still returns.
     Test: `uv run pytest tests/test_traces.py::test_a_slow_redis_does_not_hold_the_completion`.
     """
-    await _client().incr(DROPPED_KEY)
+    await fast_redis().execute("INCR", DROPPED_KEY)
 
 
 async def enqueue_trace(payload: dict[str, object]) -> None:
@@ -273,14 +281,8 @@ async def enqueue_trace(payload: dict[str, object]) -> None:
             payload.get("team_id"),
             exc.__class__.__name__,
         )
-        stale = _forget_client()
-        if stale is not None:
-            try:
-                await asyncio.wait_for(stale.aclose(), timeout=0.05)
-            except Exception:
-                log.warning("trace client close failed")
         try:
-            await asyncio.wait_for(_incr_dropped(), timeout=0.05)
+            await asyncio.wait_for(_incr_dropped(), timeout=0.1)
         except Exception:
             log.warning("trace drop counter failed")
 
