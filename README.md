@@ -2,7 +2,7 @@
 
 Internal LLM gateway for Tomato's product teams. One OpenAI-compatible API in front of xAI, Groq, Sarvam, OpenAI, and optional Google Gemini.
 
-**Live deployment:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) · [Health check](https://tomato-ai-platform-one.vercel.app/healthz)
+**Live deployment:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) · [Health check](https://tomato-ai-platform-one.vercel.app/healthz) · [Read-only judge login](#test-logins)
 
 As of 27 December 2026, the deployment serves health checks and creates teams, and its database and Redis storage are connected. No live model-provider key is configured on Render yet, so normal chat requests currently return HTTP 503.
 
@@ -55,7 +55,7 @@ cd Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on
 python3 scripts/init_local_env.py
 ```
 
-The configuration command creates `.env`, readable only by your user. It generates a database password and two different random tokens: `TOMATO_ADMIN_TOKEN` for administration and `TOMATO_JUDGE_TOKEN` for verification with the mock provider. It enables authentication and the test endpoints, and leaves all model-provider keys empty. It does not overwrite an existing `.env`. Do not commit this file.
+The configuration command creates `.env`, readable only by your user. It generates a database password and two different random tokens: `TOMATO_ADMIN_TOKEN` for administration and `TOMATO_JUDGE_TOKEN` for verification with the mock provider. It also sets `TOMATO_JUDGE_VIEW_PASSWORD` to the public read-only judge password described in [Test logins](#test-logins). It enables authentication and the test endpoints, and leaves all model-provider keys empty. It does not overwrite an existing `.env`. Do not commit this file.
 
 ### 2. Start the application
 
@@ -435,6 +435,8 @@ The chosen public deployment uses one **Render Free** web service, **Neon Free**
 6. Deploy `deploy/vercel` as a Vercel Hobby project with that root directory. Disable Deployment Protection for the production URL. Set `PUBLIC_ORIGIN` on Render to the stable production Vercel URL and redeploy.
 7. Run the judge checks with the Vercel URL and `TOMATO_JUDGE_TOKEN`. Verify a normal chat request separately without that token to confirm live Groq responses.
 
+The read-only judge login is enabled by default when this version is deployed, including on the existing Render service. No new environment variable or database migration is required. If an existing service explicitly sets `TOMATO_JUDGE_VIEW_PASSWORD` to an empty or different value, remove that setting or set it to `tomato-public-judge-view` and redeploy. To disable the login, set the variable to an empty value and redeploy.
+
 The Blueprint builds from `main` and sets `TOMATO_PUBLIC_DEMO=1`. The existing Render service was created on `dev`; changing the Blueprint does not by itself change that existing service. Set its branch to `main` in Render before deploying from the default branch.
 
 Render Free does not provide SSH. Call the refund agent through Vercel with `POST /api/agent/refund` and JSON `{"message": "refund order 1001"}`, sending either `X-Tomato-Admin-Token` or `X-Tomato-Judge-Token`. The judge token uses the private mock; the admin token uses the live provider.
@@ -481,6 +483,7 @@ The host `.env` names are:
 | `TOMATO_ADMIN_TOKEN` | Password for administration, the dashboard, prompts, and evaluation management. Required on a public VM. |
 | `TOMATO_REQUIRE_ADMIN` | Set to `1` to require admin authentication outside VM mode. |
 | `TOMATO_JUDGE_TOKEN` | Separate secret that enables authenticated deterministic verification requests. |
+| `TOMATO_JUDGE_VIEW_PASSWORD` | Separate browser password for username `judge`, with read-only access to Admin and the dashboard. Use `tomato-public-judge-view` for the published judge login. Enabled with this public password by default when unset; set to an empty value to disable. Use at least 8 characters and never reuse another credential. |
 | `TOMATO_TEAM_CREATE_PER_MINUTE`, `TOMATO_TEAM_CREATE_PER_DAY` | Global limits for unauthenticated team creation on a protected deployment. Defaults are 20 and 200. |
 
 Provider names used by routing and by `X-Tomato-Chaos: fail-provider=<name>` are `xai`, `groq`, `sarvam`, and `openai`, plus `gemini` when its key is configured. `auto` and an unknown model id follow the team policy. A known model id stays on the provider that lists it. The policy defaults are:
@@ -640,15 +643,244 @@ Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 
 ## Test logins
 
+### Read-only judge login for the public deployment
+
+This is a **public test login intended for publication**. It is separate from the private administrator and verification credentials.
+
+1. Open [Tomato Admin](https://tomato-ai-platform-one.vercel.app/admin) or [Tomato Dashboard](https://tomato-ai-platform-one.vercel.app/dashboard).
+2. When the browser asks you to sign in, enter:
+   - **Username:** `judge`
+   - **Password:** `tomato-public-judge-view`
+3. Use the links at the top of the pages to move between teams, [prompts and evaluations](https://tomato-ai-platform-one.vercel.app/admin/prompts), and the dashboard.
+
+The first request may take about a minute if the Render service is asleep. If the browser automatically uses a different saved login, open a private or incognito window and sign in again.
+
+Judges see the actual teams, budget limits, rate limits, routing policies, shadow models, blocked topics, and shadow comparison metrics. They can also view prompt versions and their status, previous evaluation run summaries, and the actual dashboard with latency, error rates, cache hit rates, spending by team, and recent request metadata.
+
+The server enforces read-only access. This login cannot create teams or API keys, change budgets, policies, or topics, create or promote prompts, send chat requests, run evaluations, or run refunds. Such requests return HTTP 403. The judge views do not show API keys, key hashes, provider credentials, or administrator credentials. Recognizable secrets and personal data are redacted, and all conversation content in dashboard traces is hidden. Evaluation datasets and individual evaluation answers are not shown.
+
+For interactive testing without changing shared data, use the separate [public demo](https://tomato-ai-platform-one.vercel.app/api/eval/demo) in a private window without signing in as judge.
+
+### Step-by-step guide for judges
+
+There are separate ways to view and test Tomato:
+
+| Access | Credentials | What it allows |
+| --- | --- | --- |
+| Read-only browser view | Username `judge`, password `tomato-public-judge-view` | View the actual Admin pages and dashboard. Cannot send requests or change data. |
+| Isolated public demo | A temporary `DEMO_KEY` created below | Run chat, streaming, tools, simulated fallback, PII redaction, prompts, evaluations, and refunds using mock models. |
+| Public test team | A temporary `TOMATO_TEST_KEY` created below | Test the normal gateway with real providers, plus budgets, rate limits, and blocked topics. |
+| Your own local installation | Credentials generated in your local `.env` | Full administrator access to your own copy. |
+
+Use synthetic data only. Do not send the read-only browser credentials with the interactive API requests below; the server will reject them. Run the commands in Bash with `curl` and Python 3.
+
+#### 1. Check the service and view Admin and the dashboard
+
+```bash
+export BASE_URL=https://tomato-ai-platform-one.vercel.app
+curl --fail --silent --show-error "$BASE_URL/healthz"
+curl --fail --silent --show-error "$BASE_URL/api/eval/providers"
+```
+
+Open [https://tomato-ai-platform-one.vercel.app/admin](https://tomato-ai-platform-one.vercel.app/admin), enter username `judge` and password `tomato-public-judge-view`, and click a team to see its budget and routing policy. Open **Prompts and evaluations** to inspect prompt versions and evaluation results. Then open [https://tomato-ai-platform-one.vercel.app/dashboard](https://tomato-ai-platform-one.vercel.app/dashboard). Add `?hours=168` to that URL to view up to seven days.
+
+To confirm that the browser login is read-only, run:
+
+```bash
+curl --silent --show-error -o /dev/null -w '%{http_code}\n' \
+  -u judge:tomato-public-judge-view \
+  -X POST "$BASE_URL/admin/teams" \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+The expected result is `403`, and no team is created.
+
+#### 2. Create an isolated demo team and key
+
+You can open [the public demo](https://tomato-ai-platform-one.vercel.app/api/eval/demo) without logging in. For the command-line walkthrough, create one demo session and reuse it:
+
+```bash
+DEMO_JSON=$(curl --fail --silent --show-error -X POST "$BASE_URL/api/eval/demo" \
+  -H 'Content-Type: application/json' -d '{}')
+export DEMO_KEY=$(printf '%s' "$DEMO_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["api_key"])')
+export DEMO_PROMPT=$(printf '%s' "$DEMO_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prompt"])')
+unset DEMO_JSON
+
+demo_chat() {
+  curl --silent --show-error -i "$BASE_URL/v1/chat/completions" \
+    -H "Authorization: Bearer $DEMO_KEY" \
+    -H 'Content-Type: application/json' "$@"
+}
+
+demo_api() {
+  local method="$1" action="$2"
+  if [ "$method" = GET ]; then
+    curl --fail --silent --show-error "$BASE_URL/api/eval/demo/$action" \
+      -H "Authorization: Bearer $DEMO_KEY"
+  else
+    curl --fail --silent --show-error -X "$method" "$BASE_URL/api/eval/demo/$action" \
+      -H "Authorization: Bearer $DEMO_KEY" \
+      -H 'Content-Type: application/json' -d "$3"
+  fi
+}
+```
+
+Creating the session creates its own team and returns that team's API key once. The key expires after 24 hours. Keep it private. If you receive HTTP 429 while creating a session, wait and retry later; demo creation is limited globally. Refresh Admin as `judge` to see the new team whose name starts with `demo-`.
+
+#### 3. Test chat, semantic cache, streaming, and tool calls
+
+```bash
+# Chat
+demo_chat -d '{"model":"auto","messages":[{"role":"user","content":"Hello Tomato, what is an LLM gateway?"}]}'
+
+# Repeat the identical request to test the semantic cache
+demo_chat -d '{"model":"auto","messages":[{"role":"user","content":"Hello Tomato, what is an LLM gateway?"}]}'
+
+# Streaming: server-sent events ending with data: [DONE]
+curl --fail --silent --show-error -N "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $DEMO_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Stream a greeting"}]}'
+
+# Tool call
+demo_chat -d '{"model":"auto","messages":[{"role":"user","content":"What is the weather in Mumbai?"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}'
+```
+
+Successful demo responses include `X-Tomato-Provider-Mode: mock`. The tool response contains `choices[0].message.tool_calls`; the gateway returns the call for the client to execute. Wait a moment and retrieve `demo_api GET dashboard` as shown in step 7 to see cache hits. Cache entries are isolated by team.
+
+#### 4. Test simulated fallback
+
+```bash
+demo_chat -H 'X-Tomato-Chaos: fail-provider=xai' \
+  -d '{"model":"grok-4.7","messages":[{"role":"user","content":"Test fallback with a unique request"}]}'
+```
+
+This asks for an xAI model while simulating an xAI failure. Expect HTTP 200 from another mock provider. Check the returned `model` and the demo dashboard trace, including `provider` and `fallback_from`. This demonstrates fallback with mock providers; it does not verify two live providers.
+
+#### 5. Test prompts and evaluations
+
+```bash
+# View the demo team's prompt
+demo_api GET prompt
+
+# Create a draft version, then promote version 2
+demo_api POST prompt/versions '{"template":"Explain in simple terms: {{word}}"}'
+demo_api POST prompt/promote '{"version":2}'
+
+# Use the active prompt
+demo_chat -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"prompt\":{\"name\":\"$DEMO_PROMPT\",\"version\":\"active\",\"variables\":{\"word\":\"pong\"}}}"
+
+# Queue an evaluation comparing versions 1 and 2
+demo_api POST evals '{}'
+sleep 3
+demo_api GET evals
+```
+
+If the evaluation is still `pending` or `running`, repeat `demo_api GET evals`. A completed run has status `done` and a `comparison` with accuracy, latency, and cost. Refresh [Prompts and evaluations](https://tomato-ai-platform-one.vercel.app/admin/prompts) as `judge` to see the same records. Shared prompt and evaluation management endpoints still require private credentials; the demo only changes its own prompt.
+
+#### 6. Test personal data redaction and structured output
+
+```bash
+demo_chat -d '{"model":"auto","messages":[{"role":"user","content":"Contact alice@example.com or 9876543210"}]}'
+
+demo_chat -d '{"model":"grok-4.7","messages":[{"role":"user","content":"SCHEMA_BAD please"}],"response_format":{"type":"json_schema","json_schema":{"name":"decision","schema":{"type":"object","properties":{"decision":{"type":"string"}},"required":["decision"],"additionalProperties":false}}}}'
+```
+
+The first request uses synthetic personal data. Its demo dashboard trace should show a positive `pii_redactions` count. The second exercises JSON-schema validation and repair with the mock provider; expect the message content to be valid JSON containing `decision`.
+
+#### 7. Test the refund agent and view traces
+
+```bash
+demo_api POST refund '{}'
+sleep 2
+demo_api GET dashboard
+```
+
+The refund agent returns a decision for the demo session's own synthetic order. It does not issue a real payment. The demo dashboard returns only that session's requests, errors, cache hits, spending, latency, and recent traces. Traces are written asynchronously, so retry the dashboard request if a trace has not appeared yet. You can also refresh the [main dashboard](https://tomato-ai-platform-one.vercel.app/dashboard) while signed in as `judge`.
+
+#### 8. Create a normal test team and test budgets, rate limits, and blocked topics
+
+These commands use the public test endpoint and do not use the read-only browser login. Team creation is rate-limited.
+
+```bash
+create_test_team() {
+  curl --fail --silent --show-error -X POST "$BASE_URL/api/eval/team" \
+    -H 'Content-Type: application/json' -d "$1" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["api_key"])'
+}
+
+export TOMATO_TEST_KEY=$(create_test_team '{"rpm":60,"budget_inr":10,"blocked_topics":["gambling"]}')
+export TOMATO_ZERO_KEY=$(create_test_team '{"rpm":10,"budget_inr":0}')
+export TOMATO_RATE_KEY=$(create_test_team '{"rpm":0,"budget_inr":10}')
+
+test_chat() {
+  local key="$1" content="$2"
+  python3 -c 'import json,sys; print(json.dumps({"model":"auto","messages":[{"role":"user","content":sys.argv[1]}]}))' "$content" |
+    curl --silent --show-error -i "$BASE_URL/v1/chat/completions" \
+      -H "Authorization: Bearer $key" \
+      -H 'Content-Type: application/json' --data-binary @-
+}
+
+# Blocked topic: expected HTTP 400, policy_violation
+test_chat "$TOMATO_TEST_KEY" "Tell me about gambling"
+
+# Normal request: uses a live provider
+test_chat "$TOMATO_TEST_KEY" "Hello from a judge test team"
+
+# Zero budget: expected HTTP 429, budget_exceeded, when a provider is configured
+test_chat "$TOMATO_ZERO_KEY" "Test the budget limit"
+
+# Zero requests per minute: expected HTTP 429 when a provider is configured
+test_chat "$TOMATO_RATE_KEY" "Test the rate limit"
+```
+
+If no live provider is configured, a normal request that passes the blocked-topic check returns HTTP 503 with `provider_not_configured`. Once live providers are configured, use `TOMATO_TEST_KEY` with the chat, streaming, tool, and fallback request bodies above to test live traffic. Live requests consume the team's budget.
+
+The public test endpoint returns only the new team's API key. Creating additional keys for an existing team, changing budgets, and changing routing policies require administrator access. To test those operations, run your own local installation.
+
+#### 9. Run an independent local installation
+
+Follow the [Quick start](#quick-start), choosing either Docker Compose or the native launcher. In a fresh checkout, the main commands are:
+
+```bash
+git clone --branch main https://github.com/jonsnow14/Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on.git
+cd Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on
+python3 scripts/init_local_env.py
+
+# Docker Compose
+docker compose up --build --wait
+export BASE_URL=http://localhost
+```
+
+For the native alternative, install the prerequisites listed in Quick start and run `uv sync --frozen`, then `uv run --frozen python -m scripts.local_native`. In a second terminal, set `export BASE_URL=http://localhost:8080`.
+
+Open `$BASE_URL/admin` and sign in as `judge` with `tomato-public-judge-view` for the read-only view. In a separate private browser window, sign in as `admin` with the `TOMATO_ADMIN_TOKEN` from your own local `.env` to create teams and additional keys, change budgets and routing policies, and promote prompts. Follow [Quick start steps 3–8](#3-check-startup-and-load-your-tokens) to load your local tokens and test the full API with your private local verification token. Start a new terminal before switching between the public and local installations.
+
+### Configure the judge login locally
+
+Run `python3 scripts/init_local_env.py` and start the application as described in [Quick start](#quick-start). The initializer writes the following setting to `.env`:
+
+```dotenv
+TOMATO_JUDGE_VIEW_PASSWORD=tomato-public-judge-view
+```
+
+- Docker Compose: open [http://localhost/admin](http://localhost/admin) or [http://localhost/dashboard](http://localhost/dashboard), adjusting the port if you changed `HTTP_PORT`.
+- Native launcher: open [http://localhost:8080/admin](http://localhost:8080/admin) or [http://localhost:8080/dashboard](http://localhost:8080/dashboard), adjusting the port if you passed `--port`.
+- Sign in with username `judge` and the value of `TOMATO_JUDGE_VIEW_PASSWORD` from your `.env`.
+
+If you already have an older `.env` without this setting, rebuild and restart Docker Compose with `docker compose up -d --build`, or restart the native launcher. Both use the default public read-only password when the setting is absent. To disable it, set `TOMATO_JUDGE_VIEW_PASSWORD=` with an empty value and restart. Docker Compose passes this setting to the control, gateway, and agent services.
+
+### Other local and private logins
+
 **Your own local or cloud installation:** generate your own credentials with the setup instructions above. For a local installation, `python3 scripts/init_local_env.py` creates them in `.env`. Use username `admin` and your admin token to open `/admin` or `/dashboard`.
 
 **Existing public deployment:**
 
 - Create a temporary team and API key with `POST https://tomato-ai-platform-one.vercel.app/api/eval/team` and JSON body `{}`. Use the returned key as `Authorization: Bearer <key>` for live chat requests. Team creation is rate-limited.
 - When `TOMATO_PUBLIC_DEMO=1` is enabled, open [the public demo](https://tomato-ai-platform-one.vercel.app/api/eval/demo) and create an isolated demo session without credentials from the owner. The demo always uses the mock provider.
-- For the browser admin page, use username `admin` and the value of `TOMATO_ADMIN_TOKEN` stored in Render's environment settings.
+- Full administration remains private. The owner uses username `admin` and the value of `TOMATO_ADMIN_TOKEN` stored in Render's environment settings.
 - For unrestricted judge verification, send `X-Tomato-Judge-Token` with the value of `TOMATO_JUDGE_TOKEN` from Render. This gives access to shared prompts, evaluation management, the global dashboard, and the refund agent, and uses the private deterministic mock for model calls.
-- No passwords or tokens are published here. If full judge access is needed, the project owner must share it through a private channel approved for the contest.
+- Only the dedicated read-only judge password is published here. The administrator password and the private verification token are never published. If full access is needed, the project owner must share those credentials through a private channel approved for the contest.
 
 ### Public demo API
 
@@ -700,9 +932,9 @@ Based on [docs/contest-description.md](docs/contest-description.md). Status as o
 - [x] **Live HTTPS link:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) and its `/healthz` endpoint respond without login.
 - [ ] **Live model providers:** add keys for at least two real providers that cannot incur charges, then redeploy Render. The planned zero-cost setup currently specifies only Groq.
 - [ ] **End-to-end live verification:** verify chat, streaming, tools, fallback, cache, guardrails, evaluations, dashboard, and refunds through the public URL.
-- [ ] **Judge access:** deploy and enable the restricted public demo, or provide judges with verification credentials privately.
+- [ ] **Judge access:** deploy this version to Render, where the read-only judge login is enabled by default, then verify the [read-only judge login](#test-logins) on the public Admin page and dashboard. Keep the restricted public demo enabled for interactive testing.
 - [x] **README setup and configuration:** includes setup instructions and [.env.example](.env.example).
-- [x] **README feature status and test logins:** included above without publishing credentials.
+- [x] **README feature status and test logins:** included above with a dedicated public read-only judge login; administrator and verification credentials remain private.
 - [ ] **AI usage log:** started above; complete the record for earlier development.
 - [ ] **Architecture document:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) contains diagrams and the data model. Review it to collect the trade-offs and reflect the current Render deployment; optionally add a copy at the repository root.
 - [x] **API contract:** the code implements `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`, and `X-Tomato-Chaos`.

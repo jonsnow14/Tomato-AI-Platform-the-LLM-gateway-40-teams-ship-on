@@ -15,7 +15,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from redis.asyncio import Redis
 
-from admin.pages import key_page, new_team_page, team_list_page, team_page
+from admin.pages import key_page, new_team_page, prompts_page, team_list_page, team_page
+from shared.judge_view import viewer_active
 from control.prompts import PromoteIn, promote
 from shared.auth import write_snapshot
 from shared.budgets import budget_inr_key, budget_tokens_key, now_ms, window_key
@@ -475,7 +476,46 @@ async def list_teams() -> HTMLResponse:
     Test: `uv run pytest tests/test_admin.py::test_admin_pages_create_update_and_promote`.
     """
     teams = await asyncio.to_thread(_list_teams)
+    if viewer_active():
+        prompts, _ = await asyncio.to_thread(_list_prompts)
+        return HTMLResponse(team_list_page(teams, prompts=prompts))
     return HTMLResponse(team_list_page(teams))
+
+
+def _list_prompts() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=3) as conn:
+        prompts = conn.execute(
+            """
+            SELECT p.name, v.version, v.status, v.template
+            FROM prompts p JOIN prompt_versions v ON v.prompt_id = p.id
+            ORDER BY p.created_at DESC, p.name, v.version DESC
+            LIMIT 200
+            """
+        ).fetchall()
+        runs = conn.execute(
+            """
+            SELECT id::text, prompt_name, version_a, version_b, model_a, model_b, status
+            FROM eval_runs
+            ORDER BY created_at DESC
+            LIMIT 50
+            """
+        ).fetchall()
+    return (
+        [dict(zip(("name", "version", "status", "template"), row)) for row in prompts],
+        [
+            dict(zip(
+                ("id", "prompt_name", "version_a", "version_b", "model_a", "model_b", "status"),
+                row,
+            ))
+            for row in runs
+        ],
+    )
+
+
+@router.get("/admin/prompts", response_class=HTMLResponse)
+async def show_prompts() -> HTMLResponse:
+    prompts, runs = await asyncio.to_thread(_list_prompts)
+    return HTMLResponse(prompts_page(prompts, runs))
 
 
 @router.get("/admin/teams/new")

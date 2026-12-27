@@ -46,6 +46,7 @@ services:
     restart: unless-stopped
     command: ["python", "-m", "gateway"]
     environment:
+      TOMATO_JUDGE_VIEW_PASSWORD: ${TOMATO_JUDGE_VIEW_PASSWORD-tomato-public-judge-view}
       DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
       USD_INR: ${USD_INR:-84}
@@ -86,6 +87,7 @@ services:
     restart: unless-stopped
     command: ["python", "-m", "control"]
     environment:
+      TOMATO_JUDGE_VIEW_PASSWORD: ${TOMATO_JUDGE_VIEW_PASSWORD-tomato-public-judge-view}
       DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
       USD_INR: ${USD_INR:-84}
@@ -156,6 +158,7 @@ services:
     restart: unless-stopped
     command: ["python", "-m", "agent"]
     environment:
+      TOMATO_JUDGE_VIEW_PASSWORD: ${TOMATO_JUDGE_VIEW_PASSWORD-tomato-public-judge-view}
       DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD:-tomato}@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0
       GATEWAY_URL: http://gateway:8080

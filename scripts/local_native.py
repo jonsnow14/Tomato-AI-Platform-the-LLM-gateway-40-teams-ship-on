@@ -93,6 +93,9 @@ def main() -> None:
     try:
         values = read_env(env_path)
         env.update(values)
+        if "TOMATO_JUDGE_VIEW_PASSWORD" not in values:
+            # Enable the local read-only view for checkouts configured before this feature.
+            env.setdefault("TOMATO_JUDGE_VIEW_PASSWORD", "tomato-public-judge-view")
         ports = [args.port, args.postgres_port, args.redis_port]
         if args.databases_only:
             ports = [args.postgres_port, args.redis_port]

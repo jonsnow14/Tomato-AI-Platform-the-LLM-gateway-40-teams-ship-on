@@ -13,6 +13,8 @@ import psycopg
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
+from shared.judge_view import sanitize, viewer_active
+
 router = APIRouter()
 
 
@@ -192,6 +194,15 @@ def _page(data: dict[str, Any]) -> str:
     recent messages. The HTML table does not print those bodies.
     Test: `uv run pytest tests/test_traces.py::test_stream_lands_on_the_dashboard_without_a_hot_path_insert`.
     """
+    if viewer_active():
+        data = {
+            **data,
+            "recent": [
+                {**row, "messages": "[Hidden in read-only judge view]"}
+                for row in data["recent"]
+            ],
+        }
+        data = sanitize(data)
     p50 = data["latency_p50_ms"]
     p95 = data["latency_p95_ms"]
     spend_rows = "".join(
@@ -233,6 +244,7 @@ th, td {{ border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: left; }}
 </head>
 <body>
 <h1>Tomato dashboard</h1>
+{_viewer_banner()}
 <p>Window: last {_cell(data["hours"])} hours</p>
 <table>
 <tr><th>Latency p50 (ms)</th><td id="p50">{_cell(p50)}</td></tr>
@@ -254,6 +266,16 @@ th, td {{ border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: left; }}
 </body>
 </html>
 """
+
+
+def _viewer_banner() -> str:
+    if not viewer_active():
+        return ""
+    return (
+        '<p><a href="/admin">Teams</a> · <a href="/admin/prompts">Prompts and evaluations</a></p>'
+        "<p><strong>Read-only judge view.</strong> Conversation content, secrets, and personal "
+        "data are hidden.</p>"
+    )
 
 
 @router.get("/dashboard", response_class=HTMLResponse)

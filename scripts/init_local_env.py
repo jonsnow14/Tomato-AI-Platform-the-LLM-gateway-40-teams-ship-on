@@ -27,6 +27,7 @@ def main() -> None:
         "POSTGRES_PASSWORD": secrets.token_hex(32),
         "TOMATO_ADMIN_TOKEN": secrets.token_hex(32),
         "TOMATO_JUDGE_TOKEN": secrets.token_hex(32),
+        "TOMATO_JUDGE_VIEW_PASSWORD": "tomato-public-judge-view",
         "TOMATO_REQUIRE_ADMIN": "1",
         "TOMATO_EVAL_HOOKS": "1",
         "TOMATO_PUBLIC_DEMO": "1",
@@ -47,7 +48,7 @@ def main() -> None:
         parser.error(f"{args.output} already exists; it was not overwritten")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
-    print(f"Created {args.output} with mode 600. Admin and judge tokens were generated.")
+    print(f"Created {args.output} with mode 600. Admin and judge tokens were generated. Read-only judge login is enabled (username: judge).")
 
 
 if __name__ == "__main__":
