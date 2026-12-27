@@ -168,7 +168,7 @@ class Combined:
         path = scope.get("path", "")
         if path == "/healthz" or within(path, "/v1"):
             await self.gateway(scope, receive, send)
-        elif any(within(path, p) for p in ("/api/eval", "/api/prompts", "/admin", "/dashboard")):
+        elif any(within(path, p) for p in ("/api/eval", "/api/prompts", "/admin", "/dashboard", "/mcp")):
             await self.control(scope, receive, send)
         elif path == "/api/agent/refund":
             await self.refund(scope, receive, send)

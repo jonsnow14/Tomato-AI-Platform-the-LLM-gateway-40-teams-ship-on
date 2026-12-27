@@ -312,6 +312,8 @@ def _classify(status: int, data: object, raw: str) -> str:
     to the client. A client outcome does not fall back and does not open the breaker.
     Test: `uv run pytest tests/test_routing.py::test_retries_then_the_next_provider_and_a_missing_model_swaps_once tests/test_routing.py::test_other_4xx_is_final_and_does_not_count`.
     """
+    if status in {401, 403}:
+        return "fallback"
     if status == 429 or status >= 500:
         return "retry"
     if status == 400 and _model_missing(data, raw):
@@ -982,7 +984,7 @@ async def _one_provider(
             return None
         await record_outcome(provider.name, "fail")
         probing = False
-        if swapped:
+        if attempt.kind == "fallback" or swapped:
             return None
         retries += 1
         if retries > MAX_RETRIES:

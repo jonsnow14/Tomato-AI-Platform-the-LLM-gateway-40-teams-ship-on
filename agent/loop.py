@@ -373,7 +373,14 @@ def _tool_message(call: dict[str, object], book: SpanBook, team_id: str) -> dict
         elif name == "search_orders":
             name = "get_order"
             parsed = {"order_id": isolated[2]}
-    result = run_tool(name, parsed)
+    from shared.demo import demo_ineligible_refund
+
+    result: dict[str, object]
+    if isolated is not None and demo_ineligible_refund.get() and name in {"get_order", "issue_refund"}:
+        # Synthetic missing order: never read or modify another session's order.
+        result = {"order_id": "9999", "status": "missing", "amount_inr": "0", "refundable": False}
+    else:
+        result = run_tool(name, parsed)
     content = tokenize_text(json.dumps(result, separators=(",", ":")), book)
     call_id = str(call.get("id") or name or "call")
     log.info("refund tool team=%s tool=%s", team_id, name)

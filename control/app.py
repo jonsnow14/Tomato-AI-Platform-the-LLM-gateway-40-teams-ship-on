@@ -3,6 +3,7 @@ from control.security import ControlSecurity
 from control.dashboard import router as dashboard_router
 from control.demo import router as demo_router
 from control.hooks import router as hooks_router
+from control.mcp import router as mcp_router
 from control.prompts import router as prompts_router
 from shared.health import health_app
 from shared.ready import ping_postgres
@@ -22,6 +23,7 @@ async def _probe() -> None:
 
 app = health_app("control", _probe)
 app.include_router(hooks_router)
+app.include_router(mcp_router)
 app.include_router(demo_router)
 app.include_router(prompts_router)
 app.include_router(dashboard_router)

@@ -17,6 +17,7 @@ from shared.redis_client import command_client
 PREFIX = "tomatodemo_"
 public_demo: ContextVar[bool] = ContextVar("public_demo", default=False)
 demo_agent: ContextVar[tuple[str, str, str] | None] = ContextVar("demo_agent", default=None)
+demo_ineligible_refund: ContextVar[bool] = ContextVar("demo_ineligible_refund", default=False)
 
 _LIMIT = """
 for i = 1, #KEYS do

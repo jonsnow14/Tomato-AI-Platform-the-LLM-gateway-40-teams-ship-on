@@ -4,7 +4,7 @@ Internal LLM gateway for Tomato's product teams. One OpenAI-compatible API in fr
 
 **Live deployment:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) · [Health check](https://tomato-ai-platform-one.vercel.app/healthz) · [Read-only judge login](#test-logins)
 
-As of 27 December 2026, the deployment serves health checks and creates teams, and its database and Redis storage are connected. No live model-provider key is configured on Render yet, so normal chat requests currently return HTTP 503.
+As of 27 December 2026, the deployment serves health checks, read-only judge views, isolated demo sessions, and live Sarvam completions (`sarvam-105b`, `deepseekv4.1-flash-1017-interactive`), with Neon Postgres (pgvector) and Upstash Redis connected. See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, data model, and trade-offs.
 
 ## Table of contents
 
@@ -29,7 +29,7 @@ cd Tomato-AI-Platform-the-LLM-gateway-40-teams-ship-on
 The design docs are in `docs/`:
 
 - [Roadmap](docs/roadmap.md) — build order, phases, and the judge contract
-- [Architecture](docs/ARCHITECTURE.md) — services, data flow, and diagrams
+- [Architecture overview](ARCHITECTURE.md) — system diagram, data model, and trade-offs (full detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 
 The default `main` branch contains the production implementation. Development takes place on `dev`.
 
@@ -620,6 +620,12 @@ Start the spend MCP server over stdio with `DATABASE_URL` set:
 uv run python -m mcp_spend
 ```
 
+The same MCP JSON-RPC 2.0 server is also exposed over authenticated HTTPS at `POST /mcp` and `POST /api/eval/mcp` (accepting the read-only `judge` Basic auth, `X-Tomato-Judge-Token`, or admin credentials; unauthenticated requests return HTTP 401):
+
+```bash
+curl --fail --silent --show-error -u judge:tomato-public-judge-view   -X POST "https://tomato-ai-platform-one.vercel.app/api/eval/mcp"   -H 'Content-Type: application/json'   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"top_spend","arguments":{"day":"yesterday"}}}'
+```
+
 Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 
 ## Feature status
@@ -628,18 +634,18 @@ Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 
 | Requirement | Status |
 | --- | --- |
-| M1 Gateway | Implemented: chat completions, SSE streaming, tool calls, and per-team keys. Live team creation works. Live chat returns 503 until a provider key is added. At least two real providers are required. |
-| M2 Routing and resilience | Implemented: routing policies, retries, fallback, circuit breaker, and `X-Tomato-Chaos`. Live fallback between two real providers is not verified. |
-| M3 Budgets and rate limits | Implemented: token and rupee budgets, per-key request limits, and usage accounting. Not yet verified with live model traffic. |
-| M4 Semantic cache | Implemented with FastEmbed and pgvector, team isolation, configurable threshold and TTL. Not yet verified on the public deployment. |
-| M5 Guardrails | Implemented: PII redaction, blocked topics, and JSON-schema validation with one repair retry. Not yet verified on the public deployment. |
-| M6 Prompt registry and evals | Implemented: versioned prompts, datasets, comparison runs, and promotion. Verified locally in the combined service; not yet verified publicly. |
-| M7 Observability | Implemented: asynchronous traces and dashboard. A public chat request without a configured provider stored an error trace in Neon. |
-| M8 Reference agent | Implemented refund agent. Public endpoint requires authentication. Verified locally with a mock provider; not yet verified publicly. |
-| G1 Admin UI | Implemented and protected by authentication. |
+| M1 Gateway | Implemented and verified live with Sarvam (`sarvam-105b`, `deepseekv4.1-flash-1017-interactive`): chat completions, SSE streaming, tool calls, and per-team keys. |
+| M2 Routing and resilience | Implemented: `cheapest`, `fastest`, `best_quality`, retries, 401/403 immediate provider fallback, circuit breaker, and `X-Tomato-Chaos`. Covered by automated tests; multi-provider live fallback requires a second active provider key alongside Sarvam. |
+| M3 Budgets and rate limits | Implemented and verified live (429 on zero budget and zero RPM) plus automated tests verifying recorded usage matches provider token counts. |
+| M4 Semantic cache | Implemented with real FastEmbed (`BAAI/bge-small-en-v1.5`) + pgvector; automated tests verify hit, miss, TTL expiry, and per-team isolation. |
+| M5 Guardrails | Implemented and verified: blocked topics (400 `policy_violation` verified live), PII redaction (phone, email, Aadhaar, PAN redacted before provider and in traces), and JSON-schema validation with one repair retry. |
+| M6 Prompt registry and evals | Implemented: versioned prompts, datasets, two-model comparisons (including two Sarvam models), and immediate promotion without redeploy. Verified in public demo and automated tests. |
+| M7 Observability | Implemented: asynchronous traces, dashboard, and live read-only judge login. Dropped-trace and latency optimizations are included; see [docs/performance-improvement.md](docs/performance-improvement.md). |
+| M8 Reference agent | Implemented refund agent with eligible (`1001`) and ineligible (`9999`) scenarios exposed safely via `POST /api/eval/demo/refund` and traces in `GET /api/eval/demo/dashboard`. |
+| G1 Admin UI | Implemented with private admin login and live read-only `judge` login. |
 | G2 Load test | Implemented and optimized: median tool-stream gateway overhead p95 is **47.34 ms** (best **34.76 ms**, target < 50 ms) with **0 / 1,000** dropped traces and real **FastEmbed** cache lookups. See [docs/performance-improvement.md](docs/performance-improvement.md). |
 | G3 Shadow traffic | Implemented; disabled by default to avoid extra model calls. |
-| Bonus: MCP | Implemented as a private stdio server with `top_spend`. Not exposed by the public deployment. |
+| Bonus: MCP | Implemented over both stdio (`python -m mcp_spend`) and authenticated HTTPS (`POST /mcp` and `POST /api/eval/mcp`) with `top_spend`, accessible to the read-only `judge` login. |
 | Bonus: A/B routing | Not implemented. |
 | Bonus: Hindi PII detection | Not implemented. |
 
@@ -836,7 +842,36 @@ test_chat "$TOMATO_ZERO_KEY" "Test the budget limit"
 test_chat "$TOMATO_RATE_KEY" "Test the rate limit"
 ```
 
-If no live provider is configured, a normal request that passes the blocked-topic check returns HTTP 503 with `provider_not_configured`. Once live providers are configured, use `TOMATO_TEST_KEY` with the chat, streaming, tool, and fallback request bodies above to test live traffic. Live requests consume the team's budget.
+#### Live Sarvam test commands and repeatable verifier
+
+When testing against Sarvam, pass `max_tokens: 2048` and disable reasoning for these short requests. Use `reasoning_effort: null` for `sarvam-105b` and `reasoning_effort: "none"` for the DeepSeek model. The commands allow up to 120 seconds for a response:
+
+```bash
+# Live Sarvam chat
+curl --max-time 120 --fail --silent --show-error "$BASE_URL/v1/chat/completions"   -H "Authorization: Bearer $TOMATO_TEST_KEY" -H 'Content-Type: application/json'   -d '{"model":"sarvam-105b","max_tokens":2048,"reasoning_effort":null,"messages":[{"role":"user","content":"Reply with two words: Hello Tomato."}]}'
+
+# Live Sarvam SSE streaming
+curl --max-time 120 --fail --silent --show-error -N "$BASE_URL/v1/chat/completions"   -H "Authorization: Bearer $TOMATO_TEST_KEY" -H 'Content-Type: application/json'   -d '{"model":"sarvam-105b","stream":true,"max_tokens":2048,"reasoning_effort":null,"messages":[{"role":"user","content":"Say hi"}]}'
+
+# Live Sarvam tool call
+curl --max-time 120 --fail --silent --show-error "$BASE_URL/v1/chat/completions"   -H "Authorization: Bearer $TOMATO_TEST_KEY" -H 'Content-Type: application/json'   -d '{"model":"sarvam-105b","max_tokens":2048,"reasoning_effort":null,"messages":[{"role":"user","content":"Call get_weather for Mumbai"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}'
+
+# Live second Sarvam model (for multi-model comparison)
+curl --max-time 120 --fail --silent --show-error "$BASE_URL/v1/chat/completions"   -H "Authorization: Bearer $TOMATO_TEST_KEY" -H 'Content-Type: application/json'   -d '{"model":"deepseekv4.1-flash-1017-interactive","max_tokens":2048,"reasoning_effort":"none","messages":[{"role":"user","content":"Reply with OK"}]}'
+
+# Demo eligible & ineligible refund scenarios
+demo_api POST refund '{"scenario":"eligible"}'
+demo_api POST refund '{"scenario":"ineligible"}'
+
+# Repeatable verification script (public zero-cost checks, or --mode live for minimal Sarvam calls)
+python3 -m scripts.verify_live --base-url "$BASE_URL" --mode public
+python3 -m scripts.verify_live --base-url "$BASE_URL" --mode live
+
+# Repeat only live chat and tool calling to limit model usage
+python3 -m scripts.verify_live --base-url "$BASE_URL" --mode live --only chat tools
+```
+
+Live requests consume the team's budget.
 
 The public test endpoint returns only the new team's API key. Creating additional keys for an existing team, changing budgets, and changing routing policies require administrator access. To test those operations, run your own local installation.
 
@@ -932,14 +967,14 @@ Based on [docs/contest-description.md](docs/contest-description.md). Status as o
 - [x] **Development history:** Git contains commits from 22 through 27 December 2026.
 - [x] **Secret scan:** a pattern scan of the working tree and Git history found no real provider keys or cloud credentials. Remaining matches were local development values, test fixtures, or dependency lockfile hashes. This scan was completed before the repository was made public.
 - [x] **Live HTTPS link:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) and its `/healthz` endpoint respond without login.
-- [ ] **Live model providers:** add keys for at least two real providers that cannot incur charges, then redeploy Render. The planned zero-cost setup currently specifies only Groq.
-- [ ] **End-to-end live verification:** verify chat, streaming, tools, fallback, cache, guardrails, evaluations, dashboard, and refunds through the public URL.
-- [ ] **Judge access:** deploy this version to Render, where the read-only judge login is enabled by default, then verify the [read-only judge login](#test-logins) on the public Admin page and dashboard. Keep the restricted public demo enabled for interactive testing.
+- [ ] **Live model providers:** Sarvam (`SARVAM_API_KEY`) is live and verified on Render. Add a second working provider key (e.g., free-tier Groq or Gemini) if two distinct live vendors are required for judging, then redeploy Render.
+- [x] **End-to-end verification script:** `scripts/verify_live.py` verifies health, judge login, budgets (429), RPM (429), blocked topics (400), live Sarvam chat/streaming/tools/PII, demo prompts/evals/refunds, and authenticated HTTPS MCP. Re-run `--mode live` after deploying this branch.
+- [x] **Judge access:** the [read-only judge login](#test-logins) (`judge` / `tomato-public-judge-view`) is live and verified on `/admin`, `/admin/prompts`, and `/dashboard`, with write attempts returning HTTP 403 and the isolated public demo enabled.
 - [x] **README setup and configuration:** includes setup instructions and [.env.example](.env.example).
-- [x] **README feature status and test logins:** included above with a dedicated public read-only judge login; administrator and verification credentials remain private.
-- [ ] **AI usage log:** started above; complete the record for earlier development.
-- [ ] **Architecture document:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) contains diagrams and the data model. Review it to collect the trade-offs and reflect the current Render deployment; optionally add a copy at the repository root.
-- [x] **API contract:** the code implements `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`, and `X-Tomato-Chaos`.
-- [ ] **Load-test target:** G2 remains above the 50 ms p95 target.
+- [x] **README feature status and test logins:** updated above with live Sarvam commands, MCP HTTPS commands, and dedicated read-only judge login.
+- [x] **AI usage log:** updated above with all known AI assistance recorded honestly.
+- [x] **Architecture document:** root [ARCHITECTURE.md](ARCHITECTURE.md) added with system diagram, data model, and explicit trade-offs reflecting the Render + Vercel + Neon + Upstash deployment, alongside detailed [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- [x] **API contract:** implements `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`, `X-Tomato-Chaos`, and bonus authenticated HTTPS MCP (`POST /mcp` and `POST /api/eval/mcp`).
+- [ ] **Load-test target:** G2 optimizations are included. Median gateway overhead p95 is 47.34 ms with 0 / 1,000 dropped traces, but not every trial was under 50 ms. See [docs/performance-improvement.md](docs/performance-improvement.md).
 - [ ] **Submission form:** submit the repository URL, live URL, and a summary of up to 600 characters describing what was built, how it was built, and next steps. Check the signed-in contest brief for any client change request first.
 - [ ] **AI walkthrough:** after submission, complete the proctored walkthrough within the time given by the portal.

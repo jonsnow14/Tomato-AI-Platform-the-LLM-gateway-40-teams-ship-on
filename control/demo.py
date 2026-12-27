@@ -358,11 +358,21 @@ async def operate(action: str, request: Request) -> JSONResponse:
                 return limited
             mock = judge_mode.set(True)
             context = demo.demo_agent.set((token, session["team_id"], session["order_id"]))
+            scenario = str(body.get("scenario") or "eligible").strip().lower()
+            if scenario not in {"eligible", "ineligible"}:
+                return demo.error(400, "scenario must be eligible or ineligible")
+            prompt_msg = (
+                "Please refund order 1001"
+                if scenario == "eligible"
+                else "Please refund order 9999 (ineligible check)"
+            )
+            scenario_context = demo.demo_ineligible_refund.set(scenario == "ineligible")
             try:
-                decision = await decide("Please refund order 1001")
+                decision = await decide(prompt_msg)
             except RefundError:
                 return demo.error(502, "Demo refund failed", "refund_failed")
             finally:
+                demo.demo_ineligible_refund.reset(scenario_context)
                 demo.demo_agent.reset(context)
                 judge_mode.reset(mock)
             return _json({"decision": decision, "provider_mode": "mock"})

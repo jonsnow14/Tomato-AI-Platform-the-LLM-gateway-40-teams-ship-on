@@ -40,6 +40,7 @@ _CONTROL_READS = (
     re.compile(r"/api/eval/runs/[0-9a-fA-F-]{36}"),
 )
 _HEALTH = {"/healthz", "/readyz"}
+_CONTROL_MCP = {"/mcp", "/api/eval/mcp"}
 
 
 def viewer_active() -> bool:
@@ -247,9 +248,12 @@ class JudgeViewSecurity:
         self.service = service
 
     def _allowed(self, scope: Scope) -> bool:
-        if scope.get("method") != "GET":
-            return False
+        method = scope.get("method")
         path = scope.get("path", "")
+        if method == "POST" and self.service == "control" and path in _CONTROL_MCP:
+            return True
+        if method != "GET":
+            return False
         if path in _HEALTH:
             return True
         if self.service != "control":

@@ -29,7 +29,7 @@
 		reverse_proxy {$CONTROL_HOST:control}:{$CONTROL_PORT:8081}
 	}
 
-	@control_ui path /admin /admin/* /dashboard /dashboard/*
+	@control_ui path /admin /admin/* /dashboard /dashboard/* /mcp
 	handle @control_ui {
 		reverse_proxy {$CONTROL_HOST:control}:{$CONTROL_PORT:8081}
 	}

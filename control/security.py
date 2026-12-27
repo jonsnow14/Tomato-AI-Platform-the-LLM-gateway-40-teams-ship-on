@@ -81,6 +81,7 @@ class ControlSecurity:
             _within(path, "/api/prompts")
             or _within(path, "/api/eval")
             or _within(path, "/dashboard")
+            or path == "/mcp"
         )
         if not admin and not (judge and judge_path):
             if not os.environ.get("TOMATO_ADMIN_TOKEN", ""):

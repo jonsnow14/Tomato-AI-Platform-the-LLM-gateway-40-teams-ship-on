@@ -271,7 +271,7 @@ def test_judge_cannot_write_or_access_other_routes(data, combined):
         ("POST", "/v1/chat/completions"),
     ]
     for method, path in _routes(control_app) + _routes(gateway_app) + _routes(agent_app):
-        if method not in {"GET", "HEAD", "OPTIONS"}:
+        if method not in {"GET", "HEAD", "OPTIONS"} and path not in {"/mcp", "/api/eval/mcp"}:
             path = re.sub(r"\{[^}]+\}", team, path)
             writes.append((method, path))
     for method in ("PUT", "PATCH", "DELETE", "POST", "OPTIONS"):

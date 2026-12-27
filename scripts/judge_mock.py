@@ -137,12 +137,25 @@ def _tool_response(body: dict[str, object]) -> dict[str, object]:
         return response
     call = choice["message"]["tool_calls"][0]
     call["id"] = f"call-refund-{len(results)}"
+    joined = _joined(body)
+    target_order = "9999" if ("9999" in joined or "ineligible" in joined.lower()) else "1001"
     if not results:
-        call["function"] = {"name": "get_order", "arguments": json.dumps({"order_id": "1001"})}
+        call["function"] = {"name": "get_order", "arguments": json.dumps({"order_id": target_order})}
     else:
+        try:
+            order_info = json.loads(results[-1])
+        except json.JSONDecodeError:
+            order_info = {}
+        if not order_info.get("refundable"):
+            choice["message"] = {
+                "role": "assistant",
+                "content": "Order is not eligible for a refund based on " + results[-1],
+            }
+            choice["finish_reason"] = "stop"
+            return response
         call["function"] = {
             "name": "issue_refund",
-            "arguments": json.dumps({"order_id": "1001", "reason": "customer asked"}),
+            "arguments": json.dumps({"order_id": str(order_info.get("order_id") or target_order), "reason": "customer asked"}),
         }
     return response
 
