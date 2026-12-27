@@ -26,7 +26,7 @@ def validate_origin(value: str) -> str:
     """
     value = value.strip()
     if not value:
-        raise ValueError("VM_ORIGIN is required, for example http://<VM-public-IP>")
+        raise ValueError("VM_ORIGIN is required, for example https://<VM-public-IP>")
     if any(ch.isspace() or ord(ch) < 32 for ch in value) or "\\" in value:
         raise ValueError("VM_ORIGIN must be an HTTP or HTTPS origin")
     try:
@@ -47,6 +47,12 @@ def validate_origin(value: str) -> str:
         raise ValueError(
             "VM_ORIGIN must be an HTTP or HTTPS origin without credentials, path, query, or fragment"
         )
+    if parts.scheme != "https":
+        raise ValueError(
+            "VM_ORIGIN must use HTTPS; Vercel cannot forward credentials over public HTTP"
+        )
+    if port is not None and port != 443:
+        raise ValueError("VM_ORIGIN must use Caddy's HTTPS port 443")
     host = host.lower()
     loopback = host == "localhost" or host.endswith(".localhost")
     try:

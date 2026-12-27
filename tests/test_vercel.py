@@ -22,7 +22,7 @@ import pytest
 from scripts.vercel_config import build_config
 
 ROOT = Path(__file__).resolve().parent.parent
-VM = "http://192.0.2.10"
+VM = "https://192.0.2.10"
 
 GATEWAY_PATHS = ["/healthz", "/v1/chat/completions"]
 CONTROL_PATHS = [
@@ -91,9 +91,9 @@ def test_unlisted_paths_are_not_rewritten() -> None:
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ("http://192.0.2.10/", "http://192.0.2.10"),
+        ("https://192.0.2.10/", "https://192.0.2.10"),
         ("https://vm.example.test:443", "https://vm.example.test"),
-        ("http://[2001:db8::1]", "http://[2001:db8::1]"),
+        ("https://[2001:db8::1]", "https://[2001:db8::1]"),
     ],
 )
 def test_origin_is_normalized(value: str, expected: str) -> None:
@@ -123,6 +123,11 @@ def test_origin_is_normalized(value: str, expected: str) -> None:
         "https://example.vercel.app",
         "http://<VM-public-IP>",
         "http://192.0.2.10:bad",
+        "http://192.0.2.10",
+        "http://vm.example.test",
+        "http://[2001:db8::1]",
+        "HTTP://192.0.2.10",
+        "https://192.0.2.10:80",
     ],
 )
 def test_invalid_origin_does_not_overwrite_config(tmp_path: Path, value: str) -> None:
@@ -257,7 +262,7 @@ def caddy_origin(tmp_path: Path) -> Iterator[str]:
     Changing this: tests a different proxy configuration.
     Test: uv run pytest tests/test_vercel.py.
     """
-    binary = shutil.which("caddy")
+    binary = os.environ.get("CADDY_BIN") or shutil.which("caddy")
     if binary is None and Path("/tmp/caddy-bin/caddy").is_file():
         binary = "/tmp/caddy-bin/caddy"
     if binary is None:
