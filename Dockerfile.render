@@ -25,6 +25,7 @@ COPY agent ./agent
 COPY admin ./admin
 COPY scripts ./scripts
 COPY shared ./shared
+COPY mcp_spend ./mcp_spend
 COPY migrations ./migrations
 
 RUN useradd --create-home --uid 10001 tomato \
