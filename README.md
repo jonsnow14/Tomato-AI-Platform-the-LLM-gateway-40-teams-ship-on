@@ -282,10 +282,10 @@ Its `top_spend` tool accepts a UTC day as `YYYY-MM-DD`, or `yesterday`.
 
 Based on [docs/contest-description.md](docs/contest-description.md). Status as of 27 December 2026. The contest portal deadline recorded during review was **27 December 2026, 23:59 IST**; another AccioJob rules page listed 26 December, so confirm the deadline on the portal.
 
-- [ ] **Public GitHub repository:** the repository is currently not accessible anonymously. Make it public only after reviewing the secret scan.
-- [ ] **Default branch:** the implementation is on `dev`; `main` is still the default and contains only the initial README. Update `main` or change the default branch so judges see the project.
+- [x] **Public GitHub repository:** the repository is public and accessible without signing in.
+- [x] **Default branch:** `main` is the production and default branch. The implementation from `dev` has been merged into `main`.
 - [x] **Development history:** Git contains commits from 22 through 27 December 2026.
-- [x] **Secret scan:** a pattern scan of the working tree and Git history found no real provider keys or cloud credentials. Remaining matches were local development values, test fixtures, or dependency lockfile hashes. Recheck before making the repository public.
+- [x] **Secret scan:** a pattern scan of the working tree and Git history found no real provider keys or cloud credentials. Remaining matches were local development values, test fixtures, or dependency lockfile hashes. This scan was completed before the repository was made public.
 - [x] **Live HTTPS link:** [https://tomato-ai-platform-one.vercel.app/](https://tomato-ai-platform-one.vercel.app/) and its `/healthz` endpoint respond without login.
 - [ ] **Live model providers:** add keys for at least two real providers that cannot incur charges, then redeploy Render. The planned zero-cost setup currently specifies only Groq.
 - [ ] **End-to-end live verification:** verify chat, streaming, tools, fallback, cache, guardrails, evaluations, dashboard, and refunds through the public URL.
