@@ -8,6 +8,8 @@ As of 27 December 2026, the deployment serves health checks, read-only judge vie
 
 ## Table of contents
 
+- [Project structure](#project-structure)
+
 1. [How to clone the repo](#how-to-clone-the-repo)
 2. [Quick start](#quick-start)
 3. [Problem statement](#problem-statement)
@@ -17,6 +19,100 @@ As of 27 December 2026, the deployment serves health checks, read-only judge vie
 7. [Test logins](#test-logins)
 8. [AI usage log](#ai-usage-log)
 9. [Project submission checklist](#project-submission-checklist)
+
+## Project structure
+
+An overview of the repository. Some folders list only representative files; tests, migrations and other repetitive folders are summarized.
+
+```text
+.
+├── .dockerignore                # Files excluded from Docker builds
+├── .env.example                 # Template for environment configuration
+├── .gitignore                   # Files kept out of Git
+├── .python-version              # Python version for the project
+├── Dockerfile                   # Container image for the services, starting the gateway by default
+├── Dockerfile.render            # Container image for the Render deployment
+├── ARCHITECTURE.md              # System diagram, data model and trade-offs
+├── README.md                    # Project overview and usage guide
+├── admin                        # Server-rendered admin pages
+│   └── pages.py                 # HTML for the admin pages
+├── agent                        # Refund agent
+│   ├── __main__.py              # Start the refund agent on port 8090
+│   ├── app.py                   # HTTP entry point for the refund agent
+│   ├── loop.py                  # Refund tool loop using models through the gateway
+│   ├── orders.py                # Mock order tools used by the refund agent
+│   └── tokens.py                # Request-scoped token map for the refund agent
+├── control                      # Control plane: teams, keys, policies, prompts and dashboard
+│   ├── __main__.py              # Start the control process on port 8081
+│   ├── admin.py                 # Manage teams, API keys, budgets and policies
+│   ├── app.py                   # Assemble the control plane app
+│   ├── dashboard.py             # Dashboard queries over stored data in Postgres
+│   ├── demo.html                # Web page for the public demo
+│   ├── demo.py                  # Isolated self-service demo sessions
+│   ├── hooks.py                 # Optional evaluation hooks for judges
+│   ├── mcp.py                   # Authenticated HTTPS transport for the spend MCP server
+│   ├── prompts.py               # Prompt registry and evaluation job records
+│   └── security.py              # Control plane authentication and team-creation limits
+├── deploy                       # Reverse proxy, backup and public deployment configuration
+│   ├── Caddyfile                # Route incoming requests to the gateway and control plane
+│   ├── Caddyfile.vm             # Public ingress configuration for a VM
+│   ├── backup.env.example       # Template for backup configuration
+│   ├── backup.sh                # Back up Postgres and Redis
+│   ├── caddy-start.sh           # Start Caddy for local development or public VM HTTPS
+│   ├── systemd                  # Daily backup service and timer
+│   └── vercel                   # Vercel front-door configuration and landing page
+├── docker-compose.yml           # Run the full stack with Docker Compose
+├── docs                         # Architecture, contest description and solution roadmap
+│   ├── ARCHITECTURE.md          # Services, data flow and system design
+│   ├── contest-description.md   # Contest problem statement
+│   ├── performance-improvement.md # Gateway performance improvements and trace reliability
+│   └── roadmap.md               # Build order, phases and judge contract
+├── eval_runner                  # Prompt and model comparison jobs
+│   ├── __main__.py              # Start the evaluation runner
+│   └── runner.py                # Compare prompt versions across models through the gateway
+├── gateway                      # OpenAI-compatible data plane
+│   ├── __main__.py              # Start the gateway process on port 8080
+│   ├── app.py                   # Assemble the gateway app
+│   ├── chat.py                  # OpenAI-compatible chat completions
+│   ├── demo.py                  # Restrict public demo keys to the mock provider
+│   ├── judge.py                 # Select the private verification provider
+│   └── shadow.py                # Send shadow copies of completions to another model
+├── mcp_spend                    # MCP server for team spending
+│   ├── __main__.py              # Run the spend MCP server over stdin and stdout
+│   └── server.py                # Report which team spent the most on a given day
+├── migrations                   # Ordered SQL migrations for the Postgres database
+├── pyproject.toml               # Project metadata and dependencies
+├── render.yaml                  # Render Blueprint for the hosted service
+├── requirements.txt             # Pinned runtime dependencies exported by uv
+├── scripts                      # Setup, local startup and load-testing scripts
+│   ├── init_local_env.py        # Create local environment configuration
+│   ├── judge_mock.py            # Deterministic provider for authenticated verification
+│   ├── load_overhead.py         # Measure streaming overhead and cache-lookup latency
+│   ├── local_native.py          # Run locally without Docker
+│   ├── render_app.py            # Run the whole application in one process on Render
+│   ├── vercel_config.py         # Generate Vercel front-door configuration for the VM
+│   └── verify_live.py           # Repeatable public and live verification checks
+├── shared                       # Code shared by the gateway, control plane and workers
+│   ├── auth.py                  # Resolve team API keys through Redis and Postgres
+│   ├── breaker.py               # Per-provider circuit breaker shared through Redis
+│   ├── budgets.py               # Requests-per-minute limits and team budgets
+│   ├── cache.py                 # Semantic cache lookup and replay
+│   ├── embed.py                 # Local embeddings for the semantic cache
+│   ├── fast_redis.py            # Pipelined Redis client for hot-path gateway commands
+│   ├── http_pool.py             # Keep-alive HTTP connection pool for upstream providers
+│   ├── keys.py                  # Team API keys stored as hashes
+│   ├── migrate.py               # Apply database migrations in order
+│   ├── prompts.py               # Resolve and render prompt versions
+│   ├── providers.py             # Catalog of model providers
+│   ├── redact.py                # Redact personal information from requests
+│   ├── routing.py               # Choose providers and models according to policy
+│   ├── traces.py                # Publish trace events to a Redis stream
+│   └── usage.py                 # Remember provider usage from a completion
+├── tests                        # Automated tests for the platform
+├── uv.lock                      # Locked dependency versions for uv
+└── worker                       # Background trace consumer
+    └── consumer.py              # Insert Redis stream traces into the database
+```
 
 ## How to clone the repo
 
